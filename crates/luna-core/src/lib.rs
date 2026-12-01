@@ -408,6 +408,77 @@ impl LunaEngine {
             };
         }
 
+        if upper.starts_with("UPDATE ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let rest = trimmed[7..].trim();
+            let Some(set_idx) = rest.to_uppercase().find(" SET ") else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected SET in UPDATE".into(),
+                };
+            };
+            let table_name = rest[..set_idx].trim().to_string();
+            let after_set = rest[set_idx + 5..].trim();
+            let (assign_part, where_id) = if let Some(w_idx) = after_set.to_uppercase().find(" WHERE ") {
+                let a = after_set[..w_idx].trim();
+                let cond = after_set[w_idx + 7..].trim();
+                let id_val = cond.split('=').nth(1).and_then(|v| v.trim().parse::<u64>().ok());
+                (a, id_val)
+            } else {
+                (after_set, None)
+            };
+            let mut kv = assign_part.splitn(2, '=');
+            let col_name = kv.next().unwrap_or("").trim();
+            let new_val = kv.next().unwrap_or("").trim().trim_matches('\'').trim_matches('"').to_string();
+
+            let mut tables = self.tables.write().unwrap();
+            let Some(table) = tables.get_mut(&table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            };
+            let Some(col_idx) = table.columns.iter().position(|c| c.eq_ignore_ascii_case(col_name)) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Column '{}' not found in '{}'", col_name, table_name),
+                };
+            };
+            let mut updated = 0usize;
+            for (id, row) in table.rows.iter_mut() {
+                if where_id.is_none() || where_id == Some(*id) {
+                    if col_idx < row.len() {
+                        row[col_idx] = new_val.clone();
+                        updated += 1;
+                    }
+                }
+            }
+            drop(tables);
+            if write_wal {
+                let _ = self.append_wal(trimmed);
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Updated {} row(s) in '{}'.", updated, table_name),
+            };
+        }
+
         QueryResult {
             ok: false,
             engine_core: "OLTP-Core",
