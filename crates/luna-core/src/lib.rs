@@ -91,7 +91,7 @@ impl LunaEngine {
     }
 
     pub fn get_history(&self) -> Vec<QueryLogEntry> {
-        self.history.lock().unwrap().clone()
+        self.history.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn replay_wal(&self) -> Result<(), String> {
@@ -112,6 +112,9 @@ impl LunaEngine {
     }
 
     fn append_wal(&self, sql: &str) -> Result<(), String> {
+        if sql.contains('\n') || sql.contains('\r') {
+            return Err("WAL injection prevented: newlines not allowed in single-line WAL".into());
+        }
         let _guard = self.wal_lock.lock().map_err(|e| e.to_string())?;
         let mut file = OpenOptions::new()
             .create(true)
@@ -119,7 +122,7 @@ impl LunaEngine {
             .open(&self.wal_path)
             .map_err(|e| e.to_string())?;
         writeln!(file, "{}", sql).map_err(|e| e.to_string())?;
-        file.flush().map_err(|e| e.to_string())?;
+        file.sync_data().map_err(|e| e.to_string())?;
         self.wal_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -232,7 +235,7 @@ impl LunaEngine {
     fn execute_internal(&self, sql: &str, write_wal: bool) -> QueryResult {
         let start = Instant::now();
         let trimmed = sql.trim().trim_end_matches(';').trim();
-        let upper = trimmed.to_uppercase();
+        let upper = trimmed.to_ascii_uppercase();
 
         if upper.starts_with("CREATE TABLE ") {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);

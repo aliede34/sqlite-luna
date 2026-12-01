@@ -10,8 +10,12 @@ use std::time::Instant;
 static WAF_BLOCKED: AtomicU64 = AtomicU64::new(0);
 
 fn waf_check(ip: &str, path: &str, req: &str, rate_map: &Mutex<HashMap<String, (u32, Instant)>>) -> Option<(&'static str, &'static str)> {
-    // 1. Path traversal & XSS guard on URL path
-    let lower_path = path.to_ascii_lowercase();
+    // 1. Path traversal & XSS guard on URL path (including basic %2e/%3c decoding)
+    let lower_path = path
+        .to_ascii_lowercase()
+        .replace("%2e", ".")
+        .replace("%3c", "<")
+        .replace("%2f", "/");
     if lower_path.contains("..") || lower_path.contains("<script") || lower_path.contains("etc/passwd") || lower_path.contains("cmd.exe") {
         WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
         return Some(("403 Forbidden", "{\"ok\":false,\"error\":\"WAF: Blocked malicious path\"}"));
@@ -23,9 +27,12 @@ fn waf_check(ip: &str, path: &str, req: &str, rate_map: &Mutex<HashMap<String, (
         return Some(("413 Payload Too Large", "{\"ok\":false,\"error\":\"WAF: Payload too large\"}"));
     }
 
-    // 3. Per-IP Rate Limiter (max 120 req / 10 sec)
+    // 3. Per-IP Rate Limiter (max 120 req / 10 sec) with bounded map pruning
     if let Ok(mut map) = rate_map.lock() {
         let now = Instant::now();
+        if map.len() > 1000 {
+            map.retain(|_, v| now.duration_since(v.1).as_secs() < 10);
+        }
         let entry = map.entry(ip.to_string()).or_insert((0, now));
         if now.duration_since(entry.1).as_secs() >= 10 {
             *entry = (1, now);
@@ -219,8 +226,10 @@ fn result_to_json(r: &QueryResult) -> String {
 }
 
 fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mutex<HashMap<String, (u32, Instant)>>>) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let peer_ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "unknown".into());
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 65536];
     let Ok(n) = stream.read(&mut buf) else {
         return;
     };
@@ -228,14 +237,15 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mut
         return;
     }
     let req = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req.lines();
+    let (head_part, body_part) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+    let mut lines = head_part.lines();
     let first = lines.next().unwrap_or("");
     let parts: Vec<&str> = first.split_whitespace().collect();
     if parts.len() < 2 {
         return;
     }
     let method = parts[0];
-    let path = parts[1];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
     let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n";
 
@@ -260,10 +270,18 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mut
     if path.starts_with("/api/") {
         if let Ok(expected_key) = std::env::var("LUNA_API_KEY") {
             if !expected_key.is_empty() {
-                let authorized = req.lines().any(|l| {
-                    let lower = l.to_ascii_lowercase();
-                    (lower.starts_with("x-api-key:") || lower.starts_with("authorization:"))
-                        && l.contains(&expected_key)
+                let authorized = head_part.lines().skip(1).any(|l| {
+                    if let Some((hname, hval)) = l.split_once(':') {
+                        let hn = hname.trim();
+                        let hv = hval.trim();
+                        if hn.eq_ignore_ascii_case("x-api-key") {
+                            return hv == expected_key;
+                        }
+                        if hn.eq_ignore_ascii_case("authorization") {
+                            return hv.strip_prefix("Bearer ").map(|t| t.trim() == expected_key).unwrap_or(false);
+                        }
+                    }
+                    false
                 });
                 if !authorized {
                     let body = "{\"ok\":false,\"error\":\"Unauthorized\"}";
