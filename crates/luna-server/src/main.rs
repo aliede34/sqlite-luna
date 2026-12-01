@@ -214,6 +214,23 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>) {
             s.wal_writes
         );
         ("200 OK", "application/json", json)
+    } else if method == "GET" && path == "/api/history" {
+        let hist = engine.get_history();
+        let items: Vec<String> = hist
+            .iter()
+            .rev()
+            .map(|h| {
+                format!(
+                    "{{\"sql\":\"{}\",\"engine_core\":\"{}\",\"elapsed_us\":{},\"ok\":{},\"message\":\"{}\"}}",
+                    json_escape(&h.sql),
+                    json_escape(&h.engine_core),
+                    h.elapsed_us,
+                    h.ok,
+                    json_escape(&h.message)
+                )
+            })
+            .collect();
+        ("200 OK", "application/json", format!("[{}]", items.join(",")))
     } else if method == "POST" && path == "/api/query" {
         let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
         let res = engine.execute(body_part);

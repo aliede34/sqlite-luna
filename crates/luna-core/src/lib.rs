@@ -24,6 +24,15 @@ pub struct EngineStats {
     pub wal_writes: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct QueryLogEntry {
+    pub sql: String,
+    pub engine_core: String,
+    pub elapsed_us: u128,
+    pub ok: bool,
+    pub message: String,
+}
+
 /// Dual-Core Embedded Database Engine:
 /// - Core 1 (OLTP): Fast transactional reads/writes + WAL persistence
 /// - Core 2 (OLAP/Analytics): Parallel scans, aggregations, and stats
@@ -32,6 +41,7 @@ pub struct LunaEngine {
     wal_path: PathBuf,
     tables: Arc<RwLock<HashMap<String, Table>>>,
     wal_lock: Arc<Mutex<()>>,
+    history: Arc<Mutex<Vec<QueryLogEntry>>>,
     oltp_queries: AtomicU64,
     olap_queries: AtomicU64,
     wal_writes: AtomicU64,
@@ -57,12 +67,17 @@ impl LunaEngine {
             wal_path,
             tables: Arc::new(RwLock::new(HashMap::new())),
             wal_lock: Arc::new(Mutex::new(())),
+            history: Arc::new(Mutex::new(Vec::new())),
             oltp_queries: AtomicU64::new(0),
             olap_queries: AtomicU64::new(0),
             wal_writes: AtomicU64::new(0),
         };
         engine.replay_wal()?;
         Ok(engine)
+    }
+
+    pub fn get_history(&self) -> Vec<QueryLogEntry> {
+        self.history.lock().unwrap().clone()
     }
 
     fn replay_wal(&self) -> Result<(), String> {
@@ -119,7 +134,20 @@ impl LunaEngine {
     }
 
     pub fn execute(&self, sql: &str) -> QueryResult {
-        self.execute_internal(sql, true)
+        let res = self.execute_internal(sql, true);
+        if let Ok(mut hist) = self.history.lock() {
+            if hist.len() >= 50 {
+                hist.remove(0);
+            }
+            hist.push(QueryLogEntry {
+                sql: sql.trim().to_string(),
+                engine_core: res.engine_core.to_string(),
+                elapsed_us: res.elapsed_us,
+                ok: res.ok,
+                message: res.message.clone(),
+            });
+        }
+        res
     }
 
     fn execute_internal(&self, sql: &str, write_wal: bool) -> QueryResult {
@@ -306,6 +334,77 @@ impl LunaEngine {
                 columns: vec!["table".into(), "columns".into(), "rows".into()],
                 rows,
                 message: "OK".into(),
+            };
+        }
+
+        if upper.starts_with("DELETE FROM ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let rest = trimmed[12..].trim();
+            let (table_name, where_id) = if let Some(w_idx) = rest.to_uppercase().find(" WHERE ") {
+                let t = rest[..w_idx].trim().to_string();
+                let cond = rest[w_idx + 7..].trim();
+                let id_val = cond.split('=').nth(1).and_then(|v| v.trim().parse::<u64>().ok());
+                (t, id_val)
+            } else {
+                (rest.to_string(), None)
+            };
+            let mut tables = self.tables.write().unwrap();
+            let Some(table) = tables.get_mut(&table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            };
+            let removed = if let Some(id) = where_id {
+                if table.rows.remove(&id).is_some() { 1 } else { 0 }
+            } else {
+                let cnt = table.rows.len();
+                table.rows.clear();
+                cnt
+            };
+            drop(tables);
+            if write_wal {
+                let _ = self.append_wal(trimmed);
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Deleted {} row(s) from '{}'.", removed, table_name),
+            };
+        }
+
+        if upper.starts_with("DROP TABLE ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let table_name = trimmed[11..].trim().to_string();
+            let mut tables = self.tables.write().unwrap();
+            if tables.remove(&table_name).is_none() {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            }
+            drop(tables);
+            if write_wal {
+                let _ = self.append_wal(trimmed);
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Table '{}' dropped.", table_name),
             };
         }
 
