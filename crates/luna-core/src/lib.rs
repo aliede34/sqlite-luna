@@ -6,6 +6,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+fn extract_json_field(json_str: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let idx = json_str.find(&needle)?;
+    let after_key = json_str[idx + needle.len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    if let Some(rest) = after_colon.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    } else {
+        let end = after_colon.find([',', '}']).unwrap_or(after_colon.len());
+        Some(after_colon[..end].trim().to_string())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Table {
     pub name: String,
@@ -277,7 +291,27 @@ impl LunaEngine {
                     message: "Syntax error: expected FROM".into(),
                 };
             };
-            let table_name = trimmed[from_idx + 6..].trim().to_string();
+            let after_from = trimmed[from_idx + 6..].trim();
+            let (table_name, where_json) = if let Some(w_idx) = after_from.to_uppercase().find(" WHERE ") {
+                let t = after_from[..w_idx].trim().to_string();
+                let cond = after_from[w_idx + 7..].trim();
+                let parsed = if let Some(arrow_idx) = cond.find("->>") {
+                    let after_arrow = cond[arrow_idx + 3..].trim();
+                    if let Some(eq_idx) = after_arrow.find('=') {
+                        let key = after_arrow[..eq_idx].trim().trim_matches('\'').trim_matches('"').to_string();
+                        let val = after_arrow[eq_idx + 1..].trim().trim_matches('\'').trim_matches('"').to_string();
+                        Some((key, val))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (t, parsed)
+            } else {
+                (after_from.to_string(), None)
+            };
+
             let tables = self.tables.read().unwrap();
             let Some(table) = tables.get(&table_name) else {
                 return QueryResult {
@@ -305,6 +339,12 @@ impl LunaEngine {
             cols.extend(table.columns.clone());
             let mut rows = Vec::with_capacity(table.rows.len());
             for (id, vals) in &table.rows {
+                if let Some((ref jkey, ref jval)) = where_json {
+                    let matched = vals.iter().any(|cell| extract_json_field(cell, jkey).as_deref() == Some(jval.as_str()));
+                    if !matched {
+                        continue;
+                    }
+                }
                 let mut r = vec![id.to_string()];
                 r.extend(vals.clone());
                 rows.push(r);
