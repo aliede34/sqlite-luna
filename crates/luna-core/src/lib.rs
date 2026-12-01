@@ -164,6 +164,71 @@ impl LunaEngine {
         res
     }
 
+    pub fn execute_batch(&self, sql_batch: &str) -> QueryResult {
+        let start = Instant::now();
+        let stmts: Vec<&str> = sql_batch
+            .split(';')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if stmts.len() <= 1 {
+            return self.execute(sql_batch);
+        }
+
+        let mut last_res = QueryResult {
+            ok: true,
+            engine_core: "OLTP-Core",
+            elapsed_us: 0,
+            columns: vec![],
+            rows: vec![],
+            message: String::new(),
+        };
+        let mut ok_count = 0usize;
+        let mut wal_buf = String::new();
+
+        for stmt in &stmts {
+            let r = self.execute_internal(stmt, false);
+            if r.ok {
+                ok_count += 1;
+                let u = stmt.to_uppercase();
+                if u.starts_with("CREATE ")
+                    || u.starts_with("INSERT ")
+                    || u.starts_with("UPDATE ")
+                    || u.starts_with("DELETE ")
+                    || u.starts_with("DROP ")
+                {
+                    wal_buf.push_str(stmt);
+                    wal_buf.push('\n');
+                }
+            } else {
+                last_res = r;
+                last_res.elapsed_us = start.elapsed().as_micros();
+                return last_res;
+            }
+            last_res = r;
+        }
+
+        if !wal_buf.is_empty() {
+            if let Ok(_guard) = self.wal_lock.lock() {
+                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.wal_path) {
+                    let _ = file.write_all(wal_buf.as_bytes());
+                    let _ = file.flush();
+                    self.wal_writes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        last_res.elapsed_us = start.elapsed().as_micros();
+        last_res.message = format!(
+            "Batch: {}/{} statement(s) executed. {}",
+            ok_count,
+            stmts.len(),
+            last_res.message
+        );
+        last_res
+    }
+
     fn execute_internal(&self, sql: &str, write_wal: bool) -> QueryResult {
         let start = Instant::now();
         let trimmed = sql.trim().trim_end_matches(';').trim();

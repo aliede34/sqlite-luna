@@ -233,7 +233,7 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>) {
         ("200 OK", "application/json", format!("[{}]", items.join(",")))
     } else if method == "POST" && path == "/api/query" {
         let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
-        let res = engine.execute(body_part);
+        let res = engine.execute_batch(body_part);
         ("200 OK", "application/json", result_to_json(&res))
     } else {
         ("404 Not Found", "text/plain", "Not Found".to_string())
@@ -259,7 +259,7 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>) {
             break;
         }
         if !sql.is_empty() {
-            let res = engine.execute(sql);
+            let res = engine.execute_batch(sql);
             let json = result_to_json(&res);
             let _ = writeln!(writer, "{}", json);
             let _ = writer.flush();
