@@ -16,6 +16,142 @@ fn print_help() {
     println!("  DROP TABLE docs;");
 }
 
+fn extract_str(json: &str, key: &str) -> String {
+    let pat = format!("\"{}\":\"", key);
+    if let Some(i) = json.find(&pat) {
+        let rest = &json[i + pat.len()..];
+        if let Some(end) = rest.find('"') {
+            return rest[..end].replace("\\\"", "\"");
+        }
+    }
+    String::new()
+}
+
+fn extract_num(json: &str, key: &str) -> String {
+    let pat = format!("\"{}\":", key);
+    if let Some(i) = json.find(&pat) {
+        let rest = &json[i + pat.len()..];
+        let end = rest.find([',', '}']).unwrap_or(rest.len());
+        return rest[..end].trim().to_string();
+    }
+    String::new()
+}
+
+fn parse_str_array(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+            continue;
+        }
+        if ch == '\\' {
+            esc = true;
+            continue;
+        }
+        if ch == '"' {
+            if in_str {
+                out.push(cur.clone());
+                cur.clear();
+            }
+            in_str = !in_str;
+        } else if in_str {
+            cur.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_columns(json: &str) -> Vec<String> {
+    let pat = "\"columns\":[";
+    if let Some(i) = json.find(pat) {
+        let rest = &json[i + pat.len()..];
+        if let Some(end) = rest.find(']') {
+            return parse_str_array(&rest[..end]);
+        }
+    }
+    Vec::new()
+}
+
+fn extract_rows(json: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let pat = "\"rows\":[";
+    let Some(i) = json.find(pat) else {
+        return rows;
+    };
+    let rest = &json[i + pat.len()..];
+    let mut depth = 0;
+    let mut start = None;
+    for (idx, ch) in rest.char_indices() {
+        if ch == '[' {
+            if depth == 0 {
+                start = Some(idx + 1);
+            }
+            depth += 1;
+        } else if ch == ']' {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+            if depth == 0 {
+                if let Some(s) = start {
+                    rows.push(parse_str_array(&rest[s..idx]));
+                }
+                start = None;
+            }
+        }
+    }
+    rows
+}
+
+fn print_formatted_response(json: &str) {
+    let core = extract_str(json, "engine_core");
+    let msg = extract_str(json, "message");
+    let us = extract_num(json, "elapsed_us");
+    let cols = extract_columns(json);
+    let rows = extract_rows(json);
+
+    if !cols.is_empty() {
+        let mut widths: Vec<usize> = cols.iter().map(|c| c.chars().count()).collect();
+        for r in &rows {
+            for (i, cell) in r.iter().enumerate() {
+                if i < widths.len() {
+                    widths[i] = widths[i].max(cell.chars().count());
+                }
+            }
+        }
+        let sep: String = widths
+            .iter()
+            .map(|w| "-".repeat(*w + 2))
+            .collect::<Vec<_>>()
+            .join("+");
+        println!("+{}+", sep);
+        let hdr: String = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!(" {:width$} ", c, width = widths[i]))
+            .collect::<Vec<_>>()
+            .join("|");
+        println!("|{}|", hdr);
+        println!("+{}+", sep);
+        for r in &rows {
+            let line: String = (0..cols.len())
+                .map(|i| {
+                    let val = r.get(i).map(|s| s.as_str()).unwrap_or("");
+                    format!(" {:width$} ", val, width = widths[i])
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            println!("|{}|", line);
+        }
+        println!("+{}+", sep);
+    }
+    println!("[{}] {} ({} µs)", core, msg, us);
+}
+
 fn send_sql(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, sql: &str) -> bool {
     if writeln!(stream, "{}", sql).is_err() || stream.flush().is_err() {
         eprintln!("Bağlantı koptu.");
@@ -26,7 +162,7 @@ fn send_sql(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, sql: &str
         eprintln!("Sunucu bağlantıyı kapattı.");
         return false;
     }
-    println!("{}", resp.trim());
+    print_formatted_response(resp.trim());
     true
 }
 
