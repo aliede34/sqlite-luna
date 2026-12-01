@@ -200,8 +200,51 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>) {
     let method = parts[0];
     let path = parts[1];
 
+    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n";
+
+    if method == "OPTIONS" {
+        let resp = format!("HTTP/1.1 204 No Content\r\n{}Connection: close\r\n\r\n", cors);
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if path.starts_with("/api/") {
+        if let Ok(expected_key) = std::env::var("LUNA_API_KEY") {
+            if !expected_key.is_empty() {
+                let authorized = req.lines().any(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    (lower.starts_with("x-api-key:") || lower.starts_with("authorization:"))
+                        && l.contains(&expected_key)
+                });
+                if !authorized {
+                    let body = "{\"ok\":false,\"error\":\"Unauthorized\"}";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        cors,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    return;
+                }
+            }
+        }
+    }
+
     let (status, ctype, body) = if method == "GET" && path == "/" {
         ("200 OK", "text/html; charset=utf-8", WEB_HTML.to_string())
+    } else if method == "GET" && path == "/api/health" {
+        ("200 OK", "application/json", "{\"status\":\"ok\",\"engine\":\"sqlite-luna\"}".to_string())
+    } else if method == "GET" && path == "/api/tables" {
+        let tbls = engine.list_tables();
+        let items: Vec<String> = tbls
+            .iter()
+            .map(|(n, cols, cnt)| {
+                let c_json: Vec<String> = cols.iter().map(|c| format!("\"{}\"", json_escape(c))).collect();
+                format!("{{\"name\":\"{}\",\"columns\":[{}],\"rows\":{}}}", json_escape(n), c_json.join(","), cnt)
+            })
+            .collect();
+        ("200 OK", "application/json", format!("[{}]", items.join(",")))
     } else if method == "GET" && path == "/api/stats" {
         let s = engine.stats();
         let json = format!(
@@ -240,8 +283,9 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>) {
     };
 
     let resp = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {}\r\n{}Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status,
+        cors,
         ctype,
         body.len(),
         body
