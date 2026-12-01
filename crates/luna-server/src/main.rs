@@ -1,8 +1,44 @@
 use luna_core::{LunaEngine, QueryResult};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
+
+static WAF_BLOCKED: AtomicU64 = AtomicU64::new(0);
+
+fn waf_check(ip: &str, path: &str, req: &str, rate_map: &Mutex<HashMap<String, (u32, Instant)>>) -> Option<(&'static str, &'static str)> {
+    // 1. Path traversal & XSS guard on URL path
+    let lower_path = path.to_ascii_lowercase();
+    if lower_path.contains("..") || lower_path.contains("<script") || lower_path.contains("etc/passwd") || lower_path.contains("cmd.exe") {
+        WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
+        return Some(("403 Forbidden", "{\"ok\":false,\"error\":\"WAF: Blocked malicious path\"}"));
+    }
+
+    // 2. Payload size guard (max 1 MB)
+    if req.len() > 1_048_576 {
+        WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
+        return Some(("413 Payload Too Large", "{\"ok\":false,\"error\":\"WAF: Payload too large\"}"));
+    }
+
+    // 3. Per-IP Rate Limiter (max 120 req / 10 sec)
+    if let Ok(mut map) = rate_map.lock() {
+        let now = Instant::now();
+        let entry = map.entry(ip.to_string()).or_insert((0, now));
+        if now.duration_since(entry.1).as_secs() >= 10 {
+            *entry = (1, now);
+        } else {
+            entry.0 += 1;
+            if entry.0 > 120 {
+                WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                return Some(("429 Too Many Requests", "{\"ok\":false,\"error\":\"WAF: Rate limit exceeded\"}"));
+            }
+        }
+    }
+    None
+}
 
 const WEB_HTML: &str = r#"<!DOCTYPE html>
 <html lang="tr">
@@ -182,7 +218,8 @@ fn result_to_json(r: &QueryResult) -> String {
     )
 }
 
-fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>) {
+fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mutex<HashMap<String, (u32, Instant)>>>) {
+    let peer_ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "unknown".into());
     let mut buf = [0u8; 8192];
     let Ok(n) = stream.read(&mut buf) else {
         return;
@@ -201,6 +238,18 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>) {
     let path = parts[1];
 
     let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n";
+
+    if let Some((waf_status, waf_body)) = waf_check(&peer_ip, path, &req, &rate_map) {
+        let resp = format!(
+            "HTTP/1.1 {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            waf_status,
+            cors,
+            waf_body.len(),
+            waf_body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
 
     if method == "OPTIONS" {
         let resp = format!("HTTP/1.1 204 No Content\r\n{}Connection: close\r\n\r\n", cors);
@@ -317,12 +366,14 @@ fn main() {
     let engine = Arc::new(LunaEngine::open(&db_path).expect("Failed to open database"));
 
     let web_engine = Arc::clone(&engine);
+    let rate_map = Arc::new(Mutex::new(HashMap::<String, (u32, Instant)>::new()));
     thread::spawn(move || {
         let listener = TcpListener::bind("0.0.0.0:7432").expect("Failed to bind Web UI on 7432");
-        println!("[sqlite-luna-server] Web Paneli: http://127.0.0.1:7432");
+        println!("[sqlite-luna-server] Web Paneli + WAF: http://127.0.0.1:7432");
         for stream in listener.incoming().flatten() {
             let eng = Arc::clone(&web_engine);
-            thread::spawn(move || handle_http(stream, eng));
+            let rm = Arc::clone(&rate_map);
+            thread::spawn(move || handle_http(stream, eng, rm));
         }
     });
 
