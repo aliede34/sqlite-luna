@@ -8,72 +8,140 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
 <html lang="tr">
 <head>
   <meta charset="utf-8">
-  <title>sqlite-luna — Web Yönetim Paneli</title>
+  <title>sqlite-luna Studio</title>
   <style>
+    :root { --bg: #090d16; --panel: #111827; --border: #1f2937; --accent: #38bdf8; --accent2: #818cf8; --text: #f3f4f6; --muted: #9ca3af; --ok: #34d399; --err: #f87171; }
     * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; margin: 0; padding: 24px; }
-    .container { max-width: 960px; margin: 0 auto; }
-    h1 { color: #38bdf8; margin-top: 0; }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
-    .card { background: #1e293b; padding: 14px; border-radius: 8px; border: 1px solid #334155; }
-    .card .label { font-size: 12px; color: #94a3b8; }
-    .card .val { font-size: 22px; font-weight: 700; color: #f8fafc; margin-top: 4px; }
-    textarea { width: 100%; height: 90px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 12px; font-family: monospace; font-size: 14px; }
-    .actions { display: flex; gap: 10px; margin: 10px 0 20px; flex-wrap: wrap; }
-    button { background: #0284c7; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; cursor: pointer; font-weight: 600; }
-    button:hover { background: #0369a1; }
-    button.sec { background: #334155; }
-    button.sec:hover { background: #475569; }
-    table { width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 8px; overflow: hidden; margin-top: 12px; }
-    th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid #334155; font-size: 14px; }
-    th { background: #020617; color: #94a3b8; }
-    .meta { font-size: 13px; color: #38bdf8; margin-top: 8px; }
+    body { font-family: 'Inter', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; height: 100vh; display: flex; overflow: hidden; }
+    .sidebar { width: 260px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
+    .brand-title { font-size: 18px; font-weight: 700; color: var(--accent); letter-spacing: -0.3px; }
+    .badge { font-size: 10px; background: rgba(56,189,248,0.15); color: var(--accent); padding: 2px 7px; border-radius: 99px; font-weight: 600; }
+    .sec-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin: 18px 0 8px; font-weight: 600; }
+    .table-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+    .tbl-item { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--text); transition: background 0.15s; }
+    .tbl-item:hover { background: #1f2937; }
+    .tbl-cnt { font-size: 11px; color: var(--muted); background: #090d16; padding: 1px 6px; border-radius: 4px; }
+    .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+    .topbar { background: var(--panel); border-bottom: 1px solid var(--border); padding: 12px 24px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .stat-pill { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; display: flex; flex-direction: column; min-width: 110px; }
+    .stat-pill .lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .stat-pill .val { font-size: 16px; font-weight: 700; color: var(--text); }
+    .workspace { flex: 1; padding: 20px 24px; display: flex; flex-direction: column; gap: 14px; overflow: hidden; }
+    .editor-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+    textarea { width: 100%; height: 110px; background: var(--bg); color: #e2e8f0; border: 1px solid var(--border); border-radius: 6px; padding: 12px; font-family: 'JetBrains Mono', 'Fira Code', monospace; font-size: 13.5px; resize: vertical; outline: none; }
+    textarea:focus { border-color: var(--accent); }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .btn-group { display: flex; gap: 8px; flex-wrap: wrap; }
+    button { background: var(--accent); color: #090d16; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; transition: opacity 0.15s; }
+    button:hover { opacity: 0.9; }
+    button.sec { background: #1f2937; color: var(--text); }
+    button.sec:hover { background: #374151; }
+    .status-bar { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; padding: 0 4px; }
+    .core-tag { font-weight: 600; color: var(--accent2); }
+    .results-wrap { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th { position: sticky; top: 0; background: #0f172a; color: var(--muted); font-weight: 600; text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+    td { padding: 9px 14px; border-bottom: 1px solid var(--border); color: var(--text); font-family: 'JetBrains Mono', monospace; font-size: 12.5px; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+    .empty { padding: 32px; text-align: center; color: var(--muted); font-size: 13px; }
   </style>
 </head>
 <body>
-  <div class="container">
-    <h1>sqlite-luna — Çift Çekirdekli Veritabanı Paneli</h1>
-    <div class="stats" id="stats"></div>
-    <textarea id="sql" placeholder="SQL yazın... Örn: CREATE TABLE users (name, role);"></textarea>
-    <div class="actions">
-      <button onclick="runQuery()">Çalıştır</button>
-      <button class="sec" onclick="setSql('SHOW TABLES;')">Tabloları Göster</button>
-      <button class="sec" onclick="setSql('CREATE TABLE users (name, role);')">Örnek Tablo Oluştur</button>
-      <button class="sec" onclick="setSql(&quot;INSERT INTO users VALUES ('Ali', 'Admin');&quot;)">Örnek Kayıt Ekle</button>
-      <button class="sec" onclick="setSql('SELECT * FROM users;')">Kayıtları Listele</button>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-title">sqlite-luna</div>
+      <span class="badge">DUAL-CORE</span>
     </div>
-    <div id="meta" class="meta"></div>
-    <div id="result"></div>
-  </div>
+    <div class="sec-title">Tablolar</div>
+    <div class="table-list" id="table-list"><div class="empty">Tablo yok</div></div>
+    <div class="sec-title">Hızlı Şablonlar</div>
+    <div class="btn-group" style="flex-direction:column;">
+      <button class="sec" onclick="setSql('CREATE TABLE users (name, role);')">+ Örnek Tablo (users)</button>
+      <button class="sec" onclick="setSql(&quot;INSERT INTO users VALUES ('Ali', 'Admin');&quot;)">+ Örnek Kayıt Ekle</button>
+      <button class="sec" onclick="setSql('SELECT COUNT(*) FROM users;')">Satır Sayısı (OLAP)</button>
+      <button class="sec" onclick="setSql('SHOW TABLES;')">Tüm Tablolar</button>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar" id="stats"></header>
+    <section class="workspace">
+      <div class="editor-box">
+        <textarea id="sql" placeholder="SQL sorgunuzu yazın... (Çalıştırmak için Ctrl + Enter)"></textarea>
+        <div class="toolbar">
+          <div class="btn-group">
+            <button onclick="runQuery()">▶ Çalıştır (Ctrl+Enter)</button>
+            <button class="sec" onclick="setSql('')">Temizle</button>
+          </div>
+          <button class="sec" onclick="exportCsv()">⬇ CSV İndir</button>
+        </div>
+      </div>
+      <div class="status-bar">
+        <div id="meta">Hazır.</div>
+        <div id="latency" style="color:var(--muted)"></div>
+      </div>
+      <div class="results-wrap" id="result"><div class="empty">Sorgu sonuçları burada görünecek.</div></div>
+    </section>
+  </main>
   <script>
+    let lastData = null;
     function setSql(s) { document.getElementById('sql').value = s; }
+    document.getElementById('sql').addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runQuery(); }
+    });
     async function loadStats() {
       const r = await fetch('/api/stats');
       const d = await r.json();
       document.getElementById('stats').innerHTML = `
-        <div class="card"><div class="label">Tablo Sayısı</div><div class="val">${d.table_count}</div></div>
-        <div class="card"><div class="label">Toplam Satır</div><div class="val">${d.total_rows}</div></div>
-        <div class="card"><div class="label">OLTP Çekirdek</div><div class="val">${d.oltp_queries}</div></div>
-        <div class="card"><div class="label">OLAP Çekirdek</div><div class="val">${d.olap_queries}</div></div>
-        <div class="card"><div class="label">WAL Yazma</div><div class="val">${d.wal_writes}</div></div>
+        <div class="stat-pill"><span class="lbl">Veritabanı</span><span class="val" style="font-size:13px">${d.db_path}</span></div>
+        <div class="stat-pill"><span class="lbl">Tablolar</span><span class="val">${d.table_count}</span></div>
+        <div class="stat-pill"><span class="lbl">Toplam Satır</span><span class="val">${d.total_rows}</span></div>
+        <div class="stat-pill"><span class="lbl">OLTP Çekirdek</span><span class="val" style="color:var(--accent)">${d.oltp_queries}</span></div>
+        <div class="stat-pill"><span class="lbl">OLAP Çekirdek</span><span class="val" style="color:var(--accent2)">${d.olap_queries}</span></div>
+        <div class="stat-pill"><span class="lbl">WAL Yazma</span><span class="val" style="color:var(--ok)">${d.wal_writes}</span></div>
       `;
     }
+    async function loadTables() {
+      const r = await fetch('/api/query', { method: 'POST', body: 'SHOW TABLES;' });
+      const d = await r.json();
+      const el = document.getElementById('table-list');
+      if (!d.rows || d.rows.length === 0) { el.innerHTML = '<div class="empty">Henüz tablo yok</div>'; return; }
+      el.innerHTML = d.rows.map(row => `
+        <div class="tbl-item" onclick="setSql('SELECT * FROM ${row[0]};'); runQuery();">
+          <span>${row[0]}</span><span class="tbl-cnt">${row[2]}</span>
+        </div>
+      `).join('');
+    }
     async function runQuery() {
-      const sql = document.getElementById('sql').value;
+      const sql = document.getElementById('sql').value.trim();
+      if (!sql) return;
       const r = await fetch('/api/query', { method: 'POST', body: sql });
       const d = await r.json();
-      document.getElementById('meta').textContent = `[${d.engine_core}] ${d.message} (${d.elapsed_us} µs)`;
+      lastData = d;
+      document.getElementById('meta').innerHTML = `<span class="core-tag">[${d.engine_core}]</span> <span style="color:${d.ok ? 'var(--ok)' : 'var(--err)'}">${d.message}</span>`;
+      document.getElementById('latency').textContent = `${d.elapsed_us} µs`;
       if (d.columns && d.columns.length > 0) {
         let h = '<table><thead><tr>' + d.columns.map(c => `<th>${c}</th>`).join('') + '</tr></thead><tbody>';
         h += d.rows.map(row => '<tr>' + row.map(cell => `<td>${cell}</td>`).join('') + '</tr>').join('');
         h += '</tbody></table>';
         document.getElementById('result').innerHTML = h;
       } else {
-        document.getElementById('result').innerHTML = '';
+        document.getElementById('result').innerHTML = `<div class="empty">${d.message}</div>`;
       }
       loadStats();
+      loadTables();
+    }
+    function exportCsv() {
+      if (!lastData || !lastData.columns || lastData.columns.length === 0) return;
+      const lines = [lastData.columns.join(','), ...lastData.rows.map(r => r.map(c => `"${String(c).replace(/"/g,'""')}"`).join(','))];
+      const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'sqlite-luna-export.csv';
+      a.click();
     }
     loadStats();
+    loadTables();
   </script>
 </body>
 </html>"#;
