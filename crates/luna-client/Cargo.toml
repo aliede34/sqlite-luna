@@ -1,0 +1,10 @@
+[package]
+name = "luna-client"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "sqlite-luna-client"
+path = "src/main.rs"
+
+[dependencies]

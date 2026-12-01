@@ -1,0 +1,11 @@
+[package]
+name = "luna-server"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "sqlite-luna-server"
+path = "src/main.rs"
+
+[dependencies]
+luna-core = { path = "../luna-core" }

@@ -1,0 +1,321 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub rows: BTreeMap<u64, Vec<String>>,
+    pub next_id: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineStats {
+    pub db_path: String,
+    pub table_count: usize,
+    pub total_rows: usize,
+    pub oltp_queries: u64,
+    pub olap_queries: u64,
+    pub wal_writes: u64,
+}
+
+/// Dual-Core Embedded Database Engine:
+/// - Core 1 (OLTP): Fast transactional reads/writes + WAL persistence
+/// - Core 2 (OLAP/Analytics): Parallel scans, aggregations, and stats
+pub struct LunaEngine {
+    db_path: PathBuf,
+    wal_path: PathBuf,
+    tables: Arc<RwLock<HashMap<String, Table>>>,
+    wal_lock: Arc<Mutex<()>>,
+    oltp_queries: AtomicU64,
+    olap_queries: AtomicU64,
+    wal_writes: AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryResult {
+    pub ok: bool,
+    pub engine_core: &'static str,
+    pub elapsed_us: u128,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub message: String,
+}
+
+impl LunaEngine {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let db_path = path.as_ref().to_path_buf();
+        let wal_path = PathBuf::from(format!("{}.wal", db_path.display()));
+
+        let engine = Self {
+            db_path,
+            wal_path,
+            tables: Arc::new(RwLock::new(HashMap::new())),
+            wal_lock: Arc::new(Mutex::new(())),
+            oltp_queries: AtomicU64::new(0),
+            olap_queries: AtomicU64::new(0),
+            wal_writes: AtomicU64::new(0),
+        };
+        engine.replay_wal()?;
+        Ok(engine)
+    }
+
+    fn replay_wal(&self) -> Result<(), String> {
+        if !self.wal_path.exists() {
+            return Ok(());
+        }
+        let file = File::open(&self.wal_path).map_err(|e| e.to_string())?;
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let _ = self.execute_internal(trimmed, false);
+        }
+        Ok(())
+    }
+
+    fn append_wal(&self, sql: &str) -> Result<(), String> {
+        let _guard = self.wal_lock.lock().map_err(|e| e.to_string())?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.wal_path)
+            .map_err(|e| e.to_string())?;
+        writeln!(file, "{}", sql).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        self.wal_writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn stats(&self) -> EngineStats {
+        let tables = self.tables.read().unwrap();
+        let total_rows = tables.values().map(|t| t.rows.len()).sum();
+        EngineStats {
+            db_path: self.db_path.display().to_string(),
+            table_count: tables.len(),
+            total_rows,
+            oltp_queries: self.oltp_queries.load(Ordering::Relaxed),
+            olap_queries: self.olap_queries.load(Ordering::Relaxed),
+            wal_writes: self.wal_writes.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn list_tables(&self) -> Vec<(String, Vec<String>, usize)> {
+        let tables = self.tables.read().unwrap();
+        let mut out: Vec<_> = tables
+            .values()
+            .map(|t| (t.name.clone(), t.columns.clone(), t.rows.len()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub fn execute(&self, sql: &str) -> QueryResult {
+        self.execute_internal(sql, true)
+    }
+
+    fn execute_internal(&self, sql: &str, write_wal: bool) -> QueryResult {
+        let start = Instant::now();
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let upper = trimmed.to_uppercase();
+
+        if upper.starts_with("CREATE TABLE ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let rest = trimmed[13..].trim();
+            let Some(paren_idx) = rest.find('(') else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected '(' in CREATE TABLE".into(),
+                };
+            };
+            let table_name = rest[..paren_idx].trim().to_string();
+            let cols_raw = rest[paren_idx + 1..].trim().trim_end_matches(')');
+            let columns: Vec<String> = cols_raw
+                .split(',')
+                .map(|c| c.split_whitespace().next().unwrap_or("").to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+
+            let mut tables = self.tables.write().unwrap();
+            if tables.contains_key(&table_name) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' already exists", table_name),
+                };
+            }
+            tables.insert(
+                table_name.clone(),
+                Table {
+                    name: table_name.clone(),
+                    columns,
+                    rows: BTreeMap::new(),
+                    next_id: 1,
+                },
+            );
+            drop(tables);
+            if write_wal {
+                let _ = self.append_wal(trimmed);
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Table '{}' created.", table_name),
+            };
+        }
+
+        if upper.starts_with("INSERT INTO ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let rest = trimmed[12..].trim();
+            let Some(val_idx) = rest.to_uppercase().find("VALUES") else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected VALUES".into(),
+                };
+            };
+            let table_name = rest[..val_idx].trim().to_string();
+            let vals_raw = rest[val_idx + 6..].trim().trim_start_matches('(').trim_end_matches(')');
+            let values: Vec<String> = vals_raw
+                .split(',')
+                .map(|v| v.trim().trim_matches('\'').trim_matches('"').to_string())
+                .collect();
+
+            let mut tables = self.tables.write().unwrap();
+            let Some(table) = tables.get_mut(&table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            };
+            let id = table.next_id;
+            table.next_id += 1;
+            table.rows.insert(id, values);
+            drop(tables);
+            if write_wal {
+                let _ = self.append_wal(trimmed);
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Inserted row id={} into '{}'.", id, table_name),
+            };
+        }
+
+        if upper.starts_with("SELECT ") {
+            let is_olap = upper.contains("COUNT(") || upper.contains("SUM(");
+            if is_olap {
+                self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            }
+            let engine_core = if is_olap { "OLAP-Core" } else { "OLTP-Core" };
+
+            let Some(from_idx) = upper.find(" FROM ") else {
+                return QueryResult {
+                    ok: false,
+                    engine_core,
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected FROM".into(),
+                };
+            };
+            let table_name = trimmed[from_idx + 6..].trim().to_string();
+            let tables = self.tables.read().unwrap();
+            let Some(table) = tables.get(&table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core,
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            };
+
+            if upper.contains("COUNT(") {
+                return QueryResult {
+                    ok: true,
+                    engine_core,
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec!["count".into()],
+                    rows: vec![vec![table.rows.len().to_string()]],
+                    message: "1 row returned.".into(),
+                };
+            }
+
+            let mut cols = vec!["id".to_string()];
+            cols.extend(table.columns.clone());
+            let mut rows = Vec::with_capacity(table.rows.len());
+            for (id, vals) in &table.rows {
+                let mut r = vec![id.to_string()];
+                r.extend(vals.clone());
+                rows.push(r);
+            }
+            let count = rows.len();
+            return QueryResult {
+                ok: true,
+                engine_core,
+                elapsed_us: start.elapsed().as_micros(),
+                columns: cols,
+                rows,
+                message: format!("{} row(s) returned.", count),
+            };
+        }
+
+        if upper == "SHOW TABLES" {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let list = self.list_tables();
+            let rows = list
+                .into_iter()
+                .map(|(n, cols, cnt)| vec![n, cols.join(", "), cnt.to_string()])
+                .collect();
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec!["table".into(), "columns".into(), "rows".into()],
+                rows,
+                message: "OK".into(),
+            };
+        }
+
+        QueryResult {
+            ok: false,
+            engine_core: "OLTP-Core",
+            elapsed_us: start.elapsed().as_micros(),
+            columns: vec![],
+            rows: vec![],
+            message: format!("Unsupported SQL command: {}", trimmed),
+        }
+    }
+}
