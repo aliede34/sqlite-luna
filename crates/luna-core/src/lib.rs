@@ -269,6 +269,58 @@ impl LunaEngine {
             };
         }
 
+        if upper.starts_with("BACKUP ") {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let target = trimmed[7..].trim().trim_matches('\'').trim_matches('"');
+            if target.is_empty() || target.contains("..") {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Invalid backup path.".into(),
+                };
+            }
+            let _guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let mut buf = String::new();
+            let mut row_count = 0usize;
+            for t in tables.values() {
+                buf.push_str(&format!("CREATE TABLE {} ({})\n", t.name, t.columns.join(", ")));
+                for vals in t.rows.values() {
+                    let quoted: Vec<String> = vals.iter().map(|v| format!("'{}'", v.replace('\'', "''"))).collect();
+                    buf.push_str(&format!("INSERT INTO {} VALUES ({})\n", t.name, quoted.join(", ")));
+                    row_count += 1;
+                }
+            }
+            drop(tables);
+            match OpenOptions::new().create(true).write(true).truncate(true).open(target) {
+                Ok(mut f) => {
+                    let _ = f.write_all(buf.as_bytes());
+                    let _ = f.sync_data();
+                    return QueryResult {
+                        ok: true,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Backup saved to '{}' ({} rows).", target, row_count),
+                    };
+                }
+                Err(e) => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Backup failed: {}", e),
+                    };
+                }
+            }
+        }
+
         if upper.starts_with("CREATE TABLE ") {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             let rest = trimmed[13..].trim();
