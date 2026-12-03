@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -172,22 +172,23 @@ impl LunaEngine {
             return Err("WAL injection prevented: newlines not allowed in single-line WAL".into());
         }
         let _guard = self.wal_lock.lock().map_err(|e| e.to_string())?;
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.wal_path)
             .map_err(|e| e.to_string())?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
         if let Ok(k) = std::env::var("LUNA_DB_KEY") {
             if !k.is_empty() {
                 let enc = wal_xor_hex(sql.as_bytes(), k.as_bytes());
-                writeln!(file, "{}", enc).map_err(|e| e.to_string())?;
+                writeln!(writer, "{}", enc).map_err(|e| e.to_string())?;
             } else {
-                writeln!(file, "{}", sql).map_err(|e| e.to_string())?;
+                writeln!(writer, "{}", sql).map_err(|e| e.to_string())?;
             }
         } else {
-            writeln!(file, "{}", sql).map_err(|e| e.to_string())?;
+            writeln!(writer, "{}", sql).map_err(|e| e.to_string())?;
         }
-        file.sync_data().map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
         self.wal_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
