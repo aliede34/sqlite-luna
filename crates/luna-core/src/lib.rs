@@ -237,6 +237,38 @@ impl LunaEngine {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
 
+        if upper == "COMPACT" || upper == "CHECKPOINT" {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let _guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let tmp_path = PathBuf::from(format!("{}.tmp", self.wal_path.display()));
+            let mut buf = String::new();
+            let mut row_count = 0usize;
+            for t in tables.values() {
+                buf.push_str(&format!("CREATE TABLE {} ({})\n", t.name, t.columns.join(", ")));
+                for vals in t.rows.values() {
+                    let quoted: Vec<String> = vals.iter().map(|v| format!("'{}'", v.replace('\'', "''"))).collect();
+                    buf.push_str(&format!("INSERT INTO {} VALUES ({})\n", t.name, quoted.join(", ")));
+                    row_count += 1;
+                }
+            }
+            drop(tables);
+            if let Ok(mut f) = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path) {
+                let _ = f.write_all(buf.as_bytes());
+                let _ = f.sync_data();
+                let _ = std::fs::rename(&tmp_path, &self.wal_path);
+                self.wal_writes.fetch_add(1, Ordering::Relaxed);
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Compacted WAL ({} live rows, {} bytes).", row_count, buf.len()),
+            };
+        }
+
         if upper.starts_with("CREATE TABLE ") {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             let rest = trimmed[13..].trim();
