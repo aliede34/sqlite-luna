@@ -6,6 +6,53 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+fn parse_vec(s: &str) -> Option<Vec<f64>> {
+    let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
+    let vals: Vec<f64> = inner
+        .split(',')
+        .filter_map(|x| x.trim().parse::<f64>().ok())
+        .collect();
+    if vals.is_empty() { None } else { Some(vals) }
+}
+
+fn cosine_sim(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let (mut dot, mut na, mut nb) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom == 0.0 { 0.0 } else { dot / denom }
+}
+
+fn wal_xor_hex(data: &[u8], key: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 2 + 4);
+    out.push_str("ENC:");
+    for (i, b) in data.iter().enumerate() {
+        let enc = b ^ key[i % key.len()];
+        out.push_str(&format!("{:02x}", enc));
+    }
+    out
+}
+
+fn wal_unhex_xor(line: &str, key: &[u8]) -> Option<String> {
+    let hex = line.strip_prefix("ENC:")?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        let b = u8::from_str_radix(&hex[i..i + 2], 16).ok()?;
+        bytes.push(b ^ key[(i / 2) % key.len()]);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn extract_json_field(json_str: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\"", key);
     let idx = json_str.find(&needle)?;
@@ -100,13 +147,22 @@ impl LunaEngine {
         }
         let file = File::open(&self.wal_path).map_err(|e| e.to_string())?;
         let reader = BufReader::new(file);
+        let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
         for line in reader.lines() {
             let line = line.map_err(|e| e.to_string())?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let _ = self.execute_internal(trimmed, false);
+            let decoded = if trimmed.starts_with("ENC:") {
+                match &db_key {
+                    Some(k) => wal_unhex_xor(trimmed, k.as_bytes()).ok_or_else(|| "Failed to decrypt WAL (wrong LUNA_DB_KEY)".to_string())?,
+                    None => return Err("Encrypted WAL requires LUNA_DB_KEY".into()),
+                }
+            } else {
+                trimmed.to_string()
+            };
+            let _ = self.execute_internal(&decoded, false);
         }
         Ok(())
     }
@@ -121,7 +177,16 @@ impl LunaEngine {
             .append(true)
             .open(&self.wal_path)
             .map_err(|e| e.to_string())?;
-        writeln!(file, "{}", sql).map_err(|e| e.to_string())?;
+        if let Ok(k) = std::env::var("LUNA_DB_KEY") {
+            if !k.is_empty() {
+                let enc = wal_xor_hex(sql.as_bytes(), k.as_bytes());
+                writeln!(file, "{}", enc).map_err(|e| e.to_string())?;
+            } else {
+                writeln!(file, "{}", sql).map_err(|e| e.to_string())?;
+            }
+        } else {
+            writeln!(file, "{}", sql).map_err(|e| e.to_string())?;
+        }
         file.sync_data().map_err(|e| e.to_string())?;
         self.wal_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -236,6 +301,89 @@ impl LunaEngine {
         let start = Instant::now();
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
+
+        if upper.starts_with("VECTOR_SEARCH(") && trimmed.ends_with(')') {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let inner = &trimmed[14..trimmed.len() - 1];
+            let parts: Vec<&str> = inner.splitn(2, ',').collect();
+            if parts.len() < 2 {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Usage: VECTOR_SEARCH(table, '[0.1, 0.2, ...]', 5)".into(),
+                };
+            }
+            let table_name = parts[0].trim();
+            let rest = parts[1].trim();
+            let (vec_str, top_k) = if let Some(rb) = rest.find(']') {
+                let v = &rest[..=rb];
+                let k = rest[rb + 1..].trim().trim_start_matches(',').trim().parse::<usize>().unwrap_or(5);
+                (v.trim_matches('\'').trim_matches('"'), k)
+            } else {
+                (rest.trim_matches('\'').trim_matches('"'), 5)
+            };
+            let Some(qvec) = parse_vec(vec_str) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Invalid query vector.".into(),
+                };
+            };
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let Some(table) = tables.get(table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            };
+            let mut scored: Vec<(f64, u64, Vec<String>)> = Vec::new();
+            for (id, vals) in &table.rows {
+                let mut best_sim = -1.0f64;
+                for cell in vals {
+                    if let Some(v) = parse_vec(cell) {
+                        let sim = cosine_sim(&qvec, &v);
+                        if sim > best_sim {
+                            best_sim = sim;
+                        }
+                    }
+                }
+                if best_sim >= -0.99 {
+                    scored.push((best_sim, *id, vals.clone()));
+                }
+            }
+            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            scored.truncate(top_k);
+
+            let mut cols = vec!["id".to_string(), "similarity".to_string()];
+            cols.extend(table.columns.clone());
+            let rows: Vec<Vec<String>> = scored
+                .into_iter()
+                .map(|(sim, id, vals)| {
+                    let mut r = vec![id.to_string(), format!("{:.4}", sim)];
+                    r.extend(vals);
+                    r
+                })
+                .collect();
+            let cnt = rows.len();
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: cols,
+                rows,
+                message: format!("{} vector match(es) returned.", cnt),
+            };
+        }
 
         if upper == "COMPACT" || upper == "CHECKPOINT" {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
