@@ -1,0 +1,30 @@
+import json
+import urllib.request
+
+
+class LunaClient:
+    def __init__(self, base_url="http://127.0.0.1:7432", api_key=None):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+
+    def _request(self, path, method="GET", body=None):
+        headers = {"Content-Type": "text/plain; charset=utf-8"}
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+        data = body.encode("utf-8") if body is not None else None
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def query(self, sql):
+        return self._request("/api/query", method="POST", body=sql)
+
+    def tables(self):
+        return self._request("/api/tables")
+
+    def stats(self):
+        return self._request("/api/stats")
+
+    def vector_search(self, table, vector, top_k=5):
+        vec_str = "[" + ", ".join(str(x) for x in vector) + "]"
+        return self.query(f"VECTOR_SEARCH({table}, '{vec_str}', {top_k})")
