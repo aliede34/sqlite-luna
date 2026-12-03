@@ -301,7 +301,11 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mut
     let (status, ctype, body) = if method == "GET" && path == "/" {
         ("200 OK", "text/html; charset=utf-8", WEB_HTML.to_string())
     } else if method == "GET" && path == "/api/health" {
-        ("200 OK", "application/json", "{\"status\":\"ok\",\"engine\":\"sqlite-luna\"}".to_string())
+        ("200 OK", "application/json", "{\"status\":\"ok\",\"engine\":\"sqlite-luna\",\"mode\":\"multiplayer\"}".to_string())
+    } else if method == "POST" && path == "/api/replicate" {
+        let body_part = req.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+        let res = engine.execute_batch(body_part);
+        ("200 OK", "application/json", result_to_json(&res))
     } else if method == "GET" && path == "/api/tables" {
         let tbls = engine.list_tables();
         let items: Vec<String> = tbls
