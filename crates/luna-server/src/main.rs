@@ -387,6 +387,18 @@ fn main() {
     let db_path = std::env::args().nth(1).unwrap_or_else(|| "luna.db".to_string());
     let engine = Arc::new(LunaEngine::open(&db_path).expect("Failed to open database"));
 
+    if let Ok(secs_str) = std::env::var("LUNA_AUTO_BACKUP_SECS") {
+        if let Ok(secs) = secs_str.parse::<u64>() {
+            if secs > 0 {
+                let bak_engine = Arc::clone(&engine);
+                thread::spawn(move || loop {
+                    thread::sleep(std::time::Duration::from_secs(secs));
+                    let _ = bak_engine.execute("BACKUP 'luna_auto_backup.db'");
+                });
+            }
+        }
+    }
+
     let web_engine = Arc::clone(&engine);
     let rate_map = Arc::new(Mutex::new(HashMap::<String, (u32, Instant)>::new()));
     thread::spawn(move || {

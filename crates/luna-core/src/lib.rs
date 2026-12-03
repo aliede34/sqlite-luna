@@ -6,6 +6,53 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+fn split_sql_values(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut depth_br = 0i32;
+    let mut depth_brace = 0i32;
+
+    for ch in raw.chars() {
+        match ch {
+            '\'' if !in_dq => {
+                in_sq = !in_sq;
+                cur.push(ch);
+            }
+            '"' if !in_sq => {
+                in_dq = !in_dq;
+                cur.push(ch);
+            }
+            '[' if !in_sq && !in_dq => {
+                depth_br += 1;
+                cur.push(ch);
+            }
+            ']' if !in_sq && !in_dq => {
+                depth_br = (depth_br - 1).max(0);
+                cur.push(ch);
+            }
+            '{' if !in_sq && !in_dq => {
+                depth_brace += 1;
+                cur.push(ch);
+            }
+            '}' if !in_sq && !in_dq => {
+                depth_brace = (depth_brace - 1).max(0);
+                cur.push(ch);
+            }
+            ',' if !in_sq && !in_dq && depth_br == 0 && depth_brace == 0 => {
+                out.push(cur.trim().trim_matches('\'').trim_matches('"').to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().trim_matches('\'').trim_matches('"').to_string());
+    }
+    out
+}
+
 fn parse_vec(s: &str) -> Option<Vec<f64>> {
     let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
     let vals: Vec<f64> = inner
@@ -540,10 +587,7 @@ impl LunaEngine {
             };
             let table_name = rest[..val_idx].trim().to_string();
             let vals_raw = rest[val_idx + 6..].trim().trim_start_matches('(').trim_end_matches(')');
-            let values: Vec<String> = vals_raw
-                .split(',')
-                .map(|v| v.trim().trim_matches('\'').trim_matches('"').to_string())
-                .collect();
+            let values = split_sql_values(vals_raw);
 
             let mut tables = self.tables.write().unwrap();
             let Some(table) = tables.get_mut(&table_name) else {
@@ -592,8 +636,14 @@ impl LunaEngine {
                     message: "Syntax error: expected FROM".into(),
                 };
             };
-            let after_from = trimmed[from_idx + 6..].trim();
-            let (table_name, where_json) = if let Some(w_idx) = after_from.to_uppercase().find(" WHERE ") {
+            let after_from_raw = trimmed[from_idx + 6..].trim();
+            let (after_from, limit_n) = if let Some(l_idx) = after_from_raw.to_ascii_uppercase().find(" LIMIT ") {
+                let lim = after_from_raw[l_idx + 7..].trim().parse::<usize>().ok();
+                (after_from_raw[..l_idx].trim(), lim)
+            } else {
+                (after_from_raw, None)
+            };
+            let (table_name, where_json) = if let Some(w_idx) = after_from.to_ascii_uppercase().find(" WHERE ") {
                 let t = after_from[..w_idx].trim().to_string();
                 let cond = after_from[w_idx + 7..].trim();
                 let parsed = if let Some(arrow_idx) = cond.find("->>") {
@@ -649,6 +699,11 @@ impl LunaEngine {
                 let mut r = vec![id.to_string()];
                 r.extend(vals.clone());
                 rows.push(r);
+                if let Some(lim) = limit_n {
+                    if rows.len() >= lim {
+                        break;
+                    }
+                }
             }
             let count = rows.len();
             return QueryResult {
