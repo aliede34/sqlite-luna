@@ -223,3 +223,75 @@ fn test_sql_enhancements_insert_select_agg_order_limit_offset_batch() {
         "40"
     );
 }
+
+#[test]
+fn test_wal_crc32_corruption_detection() {
+    let tmp = TempDb::new("crc32");
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+        assert!(eng.execute("CREATE TABLE items (name)").ok);
+        assert!(eng.execute("INSERT INTO items VALUES ('ok_item')").ok);
+    }
+
+    let wal = fs::read_to_string(&tmp.wal).expect("read wal");
+    assert!(wal.lines().all(|l| l.starts_with("CHK:")));
+
+    // Corrupt a character in the SQL payload while keeping the same CRC32 header
+    let corrupted = wal.replacen("ok_item", "bad_itm", 1);
+    fs::write(&tmp.wal, corrupted).expect("write corrupted wal");
+
+    let err = LunaEngine::open(&tmp.db)
+        .err()
+        .expect("must fail on CRC mismatch");
+    assert!(
+        err.contains("checksum mismatch"),
+        "Unexpected error: {}",
+        err
+    );
+}
+
+#[test]
+fn test_exclusive_db_lock_and_drop_release() {
+    let tmp = TempDb::new("lock");
+    let lock_path = PathBuf::from(format!("{}.lock", tmp.db.display()));
+    {
+        let eng1 = LunaEngine::open(&tmp.db).expect("first open failed");
+        assert!(lock_path.exists());
+        // Second concurrent open on the same DB must fail
+        let second = LunaEngine::open(&tmp.db);
+        assert!(second.is_err());
+        drop(eng1);
+    }
+    // After Drop, lock file is removed and reopening succeeds
+    assert!(!lock_path.exists());
+    let _eng2 = LunaEngine::open(&tmp.db).expect("reopen after drop failed");
+    let _ = fs::remove_file(&lock_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_restrictive_0600_permissions_on_wal_and_backup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDb::new("perms");
+    let bak_path = PathBuf::from(format!("{}.bak", tmp.db.display()));
+    let _ = fs::remove_file(&bak_path);
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE priv (secret)").ok);
+    assert!(eng.execute("INSERT INTO priv VALUES ('hidden')").ok);
+    assert!(eng.execute(&format!("BACKUP '{}'", bak_path.display())).ok);
+
+    let wal_mode = fs::metadata(&tmp.wal)
+        .expect("wal metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    let bak_mode = fs::metadata(&bak_path)
+        .expect("bak metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(wal_mode, 0o600);
+    assert_eq!(bak_mode, 0o600);
+    let _ = fs::remove_file(&bak_path);
+}

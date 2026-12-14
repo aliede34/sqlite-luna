@@ -265,19 +265,277 @@ fn cosine_sim(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
-fn wal_xor_hex(data: &[u8], key: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len() * 2 + 4);
-    out.push_str("ENC:");
-    for (i, b) in data.iter().enumerate() {
-        let enc = b ^ key[i % key.len()];
-        out.push_str(&format!("{:02x}", enc));
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, val) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(val);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
 }
 
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(data);
+    let inner_hash = sha256(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 32);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[inline]
+fn chacha_quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(7);
+}
+
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let mut state = [0u32; 16];
+    state[0] = 0x61707865;
+    state[1] = 0x3320646e;
+    state[2] = 0x79622d32;
+    state[3] = 0x6b206574;
+    for i in 0..8 {
+        state[4 + i] =
+            u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+    }
+    state[12] = counter;
+    for i in 0..3 {
+        state[13 + i] = u32::from_le_bytes([
+            nonce[i * 4],
+            nonce[i * 4 + 1],
+            nonce[i * 4 + 2],
+            nonce[i * 4 + 3],
+        ]);
+    }
+    let mut working = state;
+    for _ in 0..10 {
+        chacha_quarter_round(&mut working, 0, 4, 8, 12);
+        chacha_quarter_round(&mut working, 1, 5, 9, 13);
+        chacha_quarter_round(&mut working, 2, 6, 10, 14);
+        chacha_quarter_round(&mut working, 3, 7, 11, 15);
+        chacha_quarter_round(&mut working, 0, 5, 10, 15);
+        chacha_quarter_round(&mut working, 1, 6, 11, 12);
+        chacha_quarter_round(&mut working, 2, 7, 8, 13);
+        chacha_quarter_round(&mut working, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let word = working[i].wrapping_add(state[i]);
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for (idx, chunk) in data.chunks(64).enumerate() {
+        let ks = chacha20_block(key, (idx as u32).wrapping_add(1), nonce);
+        for (b, k) in chunk.iter().zip(ks.iter()) {
+            out.push(b ^ k);
+        }
+    }
+    out
+}
+
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn random_nonce_12() -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    #[cfg(unix)]
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut nonce).is_ok() {
+            return nonce;
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let h1 = RandomState::new().build_hasher().finish().to_le_bytes();
+    let cnt = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+    nonce[..8].copy_from_slice(&h1);
+    nonce[8..12].copy_from_slice(&cnt[..4]);
+    nonce
+}
+
+fn derive_wal_keys(passphrase: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let mut enc_in = Vec::with_capacity(12 + passphrase.len());
+    enc_in.extend_from_slice(b"luna-enc-v2:");
+    enc_in.extend_from_slice(passphrase);
+    let mut mac_in = Vec::with_capacity(12 + passphrase.len());
+    mac_in.extend_from_slice(b"luna-mac-v2:");
+    mac_in.extend_from_slice(passphrase);
+    (sha256(&enc_in), sha256(&mac_in))
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        let b = u8::from_str_radix(&hex[i..i + 2], 16).ok()?;
+        bytes.push(b);
+    }
+    Some(bytes)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn wal_encrypt_v2(data: &[u8], key: &[u8]) -> String {
+    let (enc_key, mac_key) = derive_wal_keys(key);
+    let nonce = random_nonce_12();
+    let ct = chacha20_xor(&enc_key, &nonce, data);
+    let mut mac_input = Vec::with_capacity(nonce.len() + ct.len());
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ct);
+    let tag = hmac_sha256(&mac_key, &mac_input);
+    format!("ENC2:{}:{}:{}", to_hex(&nonce), to_hex(&tag), to_hex(&ct))
+}
+
+fn wal_decrypt_v2(line: &str, key: &[u8]) -> Option<String> {
+    let rest = line.strip_prefix("ENC2:")?;
+    let mut parts = rest.splitn(3, ':');
+    let nonce_vec = from_hex(parts.next()?)?;
+    let tag_vec = from_hex(parts.next()?)?;
+    let ct = from_hex(parts.next()?)?;
+    if nonce_vec.len() != 12 || tag_vec.len() != 32 {
+        return None;
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_vec);
+    let (enc_key, mac_key) = derive_wal_keys(key);
+    let mut mac_input = Vec::with_capacity(12 + ct.len());
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ct);
+    let expected_tag = hmac_sha256(&mac_key, &mac_input);
+    if !constant_time_eq(&tag_vec, &expected_tag) {
+        return None;
+    }
+    let pt = chacha20_xor(&enc_key, &nonce, &ct);
+    String::from_utf8(pt).ok()
+}
+
 fn wal_unhex_xor(line: &str, key: &[u8]) -> Option<String> {
     let hex = line.strip_prefix("ENC:")?;
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
@@ -286,6 +544,135 @@ fn wal_unhex_xor(line: &str, key: &[u8]) -> Option<String> {
         bytes.push(b ^ key[(i / 2) % key.len()]);
     }
     String::from_utf8(bytes).ok()
+}
+
+fn encode_wal_line(sql: &str, db_key: Option<&str>) -> String {
+    if let Some(k) = db_key {
+        wal_encrypt_v2(sql.as_bytes(), k.as_bytes())
+    } else {
+        format!("CHK:{:08x}:{}", crc32(sql.as_bytes()), sql)
+    }
+}
+
+fn decode_wal_line(line: &str, db_key: Option<&str>) -> Result<String, String> {
+    if line.starts_with("ENC2:") {
+        return match db_key {
+            Some(k) => wal_decrypt_v2(line, k.as_bytes()).ok_or_else(|| {
+                "Failed to decrypt/authenticate WAL (wrong LUNA_DB_KEY or tampered WAL)".to_string()
+            }),
+            None => Err("Encrypted WAL requires LUNA_DB_KEY".into()),
+        };
+    }
+    if line.starts_with("ENC:") {
+        return match db_key {
+            Some(k) => wal_unhex_xor(line, k.as_bytes())
+                .ok_or_else(|| "Failed to decrypt legacy WAL (wrong LUNA_DB_KEY)".to_string()),
+            None => Err("Encrypted WAL requires LUNA_DB_KEY".into()),
+        };
+    }
+    if let Some(rest) = line.strip_prefix("CHK:") {
+        let Some((hex_crc, sql)) = rest.split_once(':') else {
+            return Err("Corrupted WAL checksum header".into());
+        };
+        let expected =
+            u32::from_str_radix(hex_crc, 16).map_err(|_| "Invalid WAL CRC32 hex".to_string())?;
+        let actual = crc32(sql.as_bytes());
+        if expected != actual {
+            return Err(format!(
+                "WAL checksum mismatch (expected {:08x}, got {:08x})",
+                expected, actual
+            ));
+        }
+        return Ok(sql.to_string());
+    }
+    Ok(line.to_string())
+}
+
+fn open_secure_file(path: &Path, append: bool, truncate: bool) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.create(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.write(true);
+        if truncate {
+            opts.truncate(true);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(|e| e.to_string())?;
+    set_secure_permissions(path);
+    Ok(file)
+}
+
+fn set_secure_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{}", pid)).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn acquire_db_lock(lock_path: &Path, db_path: &Path) -> Result<(), String> {
+    for _ in 0..2 {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(lock_path) {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                let _ = f.sync_data();
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(contents) = std::fs::read_to_string(lock_path) {
+                    if let Ok(pid) = contents.trim().parse::<u32>() {
+                        if pid != std::process::id() && !is_pid_alive(pid) {
+                            let _ = std::fs::remove_file(lock_path);
+                            continue;
+                        }
+                        return Err(format!(
+                            "Database '{}' is already locked by PID {}",
+                            db_path.display(),
+                            pid
+                        ));
+                    }
+                }
+                return Err(format!(
+                    "Database '{}' is already locked ({})",
+                    db_path.display(),
+                    lock_path.display()
+                ));
+            }
+            Err(e) => return Err(format!("Failed to acquire lock: {}", e)),
+        }
+    }
+    Err(format!(
+        "Failed to acquire lock for '{}'",
+        db_path.display()
+    ))
 }
 
 fn extract_json_field(json_str: &str, key: &str) -> Option<String> {
@@ -335,12 +722,19 @@ pub struct QueryLogEntry {
 pub struct LunaEngine {
     db_path: PathBuf,
     wal_path: PathBuf,
+    lock_path: PathBuf,
     tables: Arc<RwLock<HashMap<String, Table>>>,
     wal_lock: Arc<Mutex<()>>,
     history: Arc<Mutex<Vec<QueryLogEntry>>>,
     oltp_queries: AtomicU64,
     olap_queries: AtomicU64,
     wal_writes: AtomicU64,
+}
+
+impl Drop for LunaEngine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -357,10 +751,13 @@ impl LunaEngine {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let db_path = path.as_ref().to_path_buf();
         let wal_path = PathBuf::from(format!("{}.wal", db_path.display()));
+        let lock_path = PathBuf::from(format!("{}.lock", db_path.display()));
+        acquire_db_lock(&lock_path, &db_path)?;
 
         let engine = Self {
             db_path,
             wal_path,
+            lock_path,
             tables: Arc::new(RwLock::new(HashMap::new())),
             wal_lock: Arc::new(Mutex::new(())),
             history: Arc::new(Mutex::new(Vec::new())),
@@ -386,22 +783,22 @@ impl LunaEngine {
         let file = File::open(&self.wal_path).map_err(|e| e.to_string())?;
         let reader = BufReader::new(file);
         let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
-        for line in reader.lines() {
+        for (line_no, line) in reader.lines().enumerate() {
             let line = line.map_err(|e| e.to_string())?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let decoded = if trimmed.starts_with("ENC:") {
-                match &db_key {
-                    Some(k) => wal_unhex_xor(trimmed, k.as_bytes())
-                        .ok_or_else(|| "Failed to decrypt WAL (wrong LUNA_DB_KEY)".to_string())?,
-                    None => return Err("Encrypted WAL requires LUNA_DB_KEY".into()),
-                }
-            } else {
-                trimmed.to_string()
-            };
-            let _ = self.execute_internal(&decoded, false);
+            let decoded = decode_wal_line(trimmed, db_key.as_deref())
+                .map_err(|e| format!("WAL line {}: {}", line_no + 1, e))?;
+            let res = self.execute_internal(&decoded, false);
+            if !res.ok {
+                return Err(format!(
+                    "WAL replay error at line {}: {}",
+                    line_no + 1,
+                    res.message
+                ));
+            }
         }
         Ok(())
     }
@@ -411,23 +808,13 @@ impl LunaEngine {
             return Err("WAL injection prevented: newlines not allowed in single-line WAL".into());
         }
         let _guard = self.wal_lock.lock().map_err(|e| e.to_string())?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.wal_path)
-            .map_err(|e| e.to_string())?;
+        let file = open_secure_file(&self.wal_path, true, false)?;
+        let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
+        let encoded = encode_wal_line(sql, db_key.as_deref());
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        if let Ok(k) = std::env::var("LUNA_DB_KEY") {
-            if !k.is_empty() {
-                let enc = wal_xor_hex(sql.as_bytes(), k.as_bytes());
-                writeln!(writer, "{}", enc).map_err(|e| e.to_string())?;
-            } else {
-                writeln!(writer, "{}", sql).map_err(|e| e.to_string())?;
-            }
-        } else {
-            writeln!(writer, "{}", sql).map_err(|e| e.to_string())?;
-        }
+        writeln!(writer, "{}", encoded).map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
+        let _ = writer.get_ref().sync_data();
         self.wal_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -535,21 +922,14 @@ impl LunaEngine {
         if !wal_stmts.is_empty() {
             let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
             if let Ok(_guard) = self.wal_lock.lock() {
-                if let Ok(file) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.wal_path)
-                {
+                if let Ok(file) = open_secure_file(&self.wal_path, true, false) {
                     let mut writer = BufWriter::with_capacity(64 * 1024, file);
                     for stmt in &wal_stmts {
-                        if let Some(ref k) = db_key {
-                            let enc = wal_xor_hex(stmt.as_bytes(), k.as_bytes());
-                            let _ = writeln!(writer, "{}", enc);
-                        } else {
-                            let _ = writeln!(writer, "{}", stmt);
-                        }
+                        let encoded = encode_wal_line(stmt, db_key.as_deref());
+                        let _ = writeln!(writer, "{}", encoded);
                     }
                     let _ = writer.flush();
+                    let _ = writer.get_ref().sync_data();
                     self.wal_writes.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -669,11 +1049,7 @@ impl LunaEngine {
             let mut row_count = 0usize;
             for t in tables.values() {
                 let create_line = format!("CREATE TABLE {} ({})", t.name, t.columns.join(", "));
-                if let Some(ref k) = db_key {
-                    buf.push_str(&wal_xor_hex(create_line.as_bytes(), k.as_bytes()));
-                } else {
-                    buf.push_str(&create_line);
-                }
+                buf.push_str(&encode_wal_line(&create_line, db_key.as_deref()));
                 buf.push('\n');
                 for (id, vals) in &t.rows {
                     let quoted: Vec<String> = vals
@@ -686,25 +1062,17 @@ impl LunaEngine {
                         t.name,
                         quoted.join(", ")
                     );
-                    if let Some(ref k) = db_key {
-                        buf.push_str(&wal_xor_hex(insert_line.as_bytes(), k.as_bytes()));
-                    } else {
-                        buf.push_str(&insert_line);
-                    }
+                    buf.push_str(&encode_wal_line(&insert_line, db_key.as_deref()));
                     buf.push('\n');
                     row_count += 1;
                 }
             }
             drop(tables);
-            if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)
-            {
+            if let Ok(mut f) = open_secure_file(&tmp_path, false, true) {
                 let _ = f.write_all(buf.as_bytes());
                 let _ = f.sync_data();
                 let _ = std::fs::rename(&tmp_path, &self.wal_path);
+                set_secure_permissions(&self.wal_path);
                 self.wal_writes.fetch_add(1, Ordering::Relaxed);
             }
             return QueryResult {
@@ -724,7 +1092,8 @@ impl LunaEngine {
         if upper.starts_with("BACKUP ") {
             self.olap_queries.fetch_add(1, Ordering::Relaxed);
             let target = trimmed[7..].trim().trim_matches('\'').trim_matches('"');
-            if target.is_empty() || target.contains("..") {
+            if target.is_empty() || target.contains("..") || target.chars().any(|c| c.is_control())
+            {
                 return QueryResult {
                     ok: false,
                     engine_core: "OLAP-Core",
@@ -736,35 +1105,31 @@ impl LunaEngine {
             }
             let _guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
             let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
             let mut buf = String::new();
             let mut row_count = 0usize;
             for t in tables.values() {
-                buf.push_str(&format!(
-                    "CREATE TABLE {} ({})\n",
-                    t.name,
-                    t.columns.join(", ")
-                ));
+                let create_line = format!("CREATE TABLE {} ({})", t.name, t.columns.join(", "));
+                buf.push_str(&encode_wal_line(&create_line, db_key.as_deref()));
+                buf.push('\n');
                 for (id, vals) in &t.rows {
                     let quoted: Vec<String> = vals
                         .iter()
                         .map(|v| format!("'{}'", v.replace('\'', "''")))
                         .collect();
-                    buf.push_str(&format!(
-                        "@ID={} INSERT INTO {} VALUES ({})\n",
+                    let insert_line = format!(
+                        "@ID={} INSERT INTO {} VALUES ({})",
                         id,
                         t.name,
                         quoted.join(", ")
-                    ));
+                    );
+                    buf.push_str(&encode_wal_line(&insert_line, db_key.as_deref()));
+                    buf.push('\n');
                     row_count += 1;
                 }
             }
             drop(tables);
-            match OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(target)
-            {
+            match open_secure_file(Path::new(target), false, true) {
                 Ok(mut f) => {
                     let _ = f.write_all(buf.as_bytes());
                     let _ = f.sync_data();
