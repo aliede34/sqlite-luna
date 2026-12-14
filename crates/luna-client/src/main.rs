@@ -166,20 +166,68 @@ fn send_sql(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, sql: &str
     true
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let addr = args
-        .get(1)
+fn parse_args(args: &[String]) -> (String, Option<String>, Option<String>) {
+    let mut positional = Vec::new();
+    let mut key = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--key" {
+            if i + 1 >= args.len() {
+                eprintln!("--key parametresi için değer gerekli.");
+                std::process::exit(1);
+            }
+            key = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--key=") {
+            key = Some(val.to_string());
+            i += 1;
+        } else {
+            positional.push(arg.clone());
+            i += 1;
+        }
+    }
+    let addr = positional
+        .first()
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:7433".to_string());
+    let one_shot = positional.get(1).cloned();
+    (addr, one_shot, key)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let (addr, one_shot_sql, cli_key) = parse_args(&args);
+    let api_key = cli_key.or_else(|| {
+        std::env::var("LUNA_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+    });
+
     let mut stream = TcpStream::connect(&addr).unwrap_or_else(|e| {
         eprintln!("Sunucuya bağlanılamadı ({}): {}", addr, e);
         std::process::exit(1);
     });
     let mut reader = BufReader::new(stream.try_clone().unwrap());
 
-    if let Some(one_shot_sql) = args.get(2) {
-        let _ = send_sql(&mut stream, &mut reader, one_shot_sql);
+    if let Some(key) = api_key {
+        if writeln!(stream, "AUTH {}", key).is_err() || stream.flush().is_err() {
+            eprintln!("Kimlik doğrulama isteği gönderilemedi.");
+            std::process::exit(1);
+        }
+        let mut auth_resp = String::new();
+        if reader.read_line(&mut auth_resp).unwrap_or(0) == 0 {
+            eprintln!("Sunucu kimlik doğrulama sırasında bağlantıyı kapattı.");
+            std::process::exit(1);
+        }
+        if !auth_resp.contains("\"ok\":true") {
+            eprintln!("Kimlik doğrulama başarısız: {}", auth_resp.trim());
+            std::process::exit(1);
+        }
+    }
+
+    if let Some(sql) = one_shot_sql {
+        let _ = send_sql(&mut stream, &mut reader, &sql);
         return;
     }
 
@@ -189,9 +237,14 @@ fn main() {
     );
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut buffer = String::new();
 
     loop {
-        print!("luna> ");
+        if buffer.is_empty() {
+            print!("luna> ");
+        } else {
+            print!("   -> ");
+        }
         let _ = stdout.flush();
 
         let mut input = String::new();
@@ -199,36 +252,49 @@ fn main() {
             break;
         }
         let trimmed = input.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.eq_ignore_ascii_case(".help") || trimmed.eq_ignore_ascii_case("HELP") {
-            print_help();
-            continue;
-        }
-        if trimmed.eq_ignore_ascii_case(".quit")
-            || trimmed.eq_ignore_ascii_case(".exit")
-            || trimmed.eq_ignore_ascii_case("EXIT")
-            || trimmed.eq_ignore_ascii_case("QUIT")
-        {
-            let _ = writeln!(stream, "EXIT");
-            break;
-        }
-        if trimmed.eq_ignore_ascii_case(".tables") {
-            if !send_sql(&mut stream, &mut reader, "SHOW TABLES;") {
+        if buffer.is_empty() {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case(".help") || trimmed.eq_ignore_ascii_case("HELP") {
+                print_help();
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case(".quit")
+                || trimmed.eq_ignore_ascii_case(".exit")
+                || trimmed.eq_ignore_ascii_case("EXIT")
+                || trimmed.eq_ignore_ascii_case("QUIT")
+            {
+                let _ = writeln!(stream, "EXIT");
                 break;
             }
-            continue;
-        }
-        if trimmed.eq_ignore_ascii_case(".stats") {
-            if !send_sql(&mut stream, &mut reader, "SHOW TABLES;") {
-                break;
+            if trimmed.eq_ignore_ascii_case(".tables") {
+                if !send_sql(&mut stream, &mut reader, "SHOW TABLES;") {
+                    break;
+                }
+                continue;
             }
-            continue;
+            if trimmed.eq_ignore_ascii_case(".stats") {
+                if !send_sql(&mut stream, &mut reader, "SHOW TABLES;") {
+                    break;
+                }
+                continue;
+            }
         }
 
-        if !send_sql(&mut stream, &mut reader, trimmed) {
-            break;
+        if !trimmed.is_empty() {
+            if !buffer.is_empty() {
+                buffer.push(' ');
+            }
+            buffer.push_str(trimmed);
+        }
+
+        if buffer.trim_end().ends_with(';') {
+            let sql = buffer.trim().to_string();
+            buffer.clear();
+            if !send_sql(&mut stream, &mut reader, &sql) {
+                break;
+            }
         }
     }
 }
