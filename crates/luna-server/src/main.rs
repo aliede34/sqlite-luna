@@ -9,22 +9,37 @@ use std::time::Instant;
 
 static WAF_BLOCKED: AtomicU64 = AtomicU64::new(0);
 
-fn waf_check(ip: &str, path: &str, req: &str, rate_map: &Mutex<HashMap<String, (u32, Instant)>>) -> Option<(&'static str, &'static str)> {
+fn waf_check(
+    ip: &str,
+    path: &str,
+    req: &str,
+    rate_map: &Mutex<HashMap<String, (u32, Instant)>>,
+) -> Option<(&'static str, &'static str)> {
     // 1. Path traversal & XSS guard on URL path (including basic %2e/%3c decoding)
     let lower_path = path
         .to_ascii_lowercase()
         .replace("%2e", ".")
         .replace("%3c", "<")
         .replace("%2f", "/");
-    if lower_path.contains("..") || lower_path.contains("<script") || lower_path.contains("etc/passwd") || lower_path.contains("cmd.exe") {
+    if lower_path.contains("..")
+        || lower_path.contains("<script")
+        || lower_path.contains("etc/passwd")
+        || lower_path.contains("cmd.exe")
+    {
         WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
-        return Some(("403 Forbidden", "{\"ok\":false,\"error\":\"WAF: Blocked malicious path\"}"));
+        return Some((
+            "403 Forbidden",
+            "{\"ok\":false,\"error\":\"WAF: Blocked malicious path\"}",
+        ));
     }
 
     // 2. Payload size guard (max 1 MB)
     if req.len() > 1_048_576 {
         WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
-        return Some(("413 Payload Too Large", "{\"ok\":false,\"error\":\"WAF: Payload too large\"}"));
+        return Some((
+            "413 Payload Too Large",
+            "{\"ok\":false,\"error\":\"WAF: Payload too large\"}",
+        ));
     }
 
     // 3. Per-IP Rate Limiter (max 120 req / 10 sec) with bounded map pruning
@@ -40,7 +55,10 @@ fn waf_check(ip: &str, path: &str, req: &str, rate_map: &Mutex<HashMap<String, (
             entry.0 += 1;
             if entry.0 > 120 {
                 WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
-                return Some(("429 Too Many Requests", "{\"ok\":false,\"error\":\"WAF: Rate limit exceeded\"}"));
+                return Some((
+                    "429 Too Many Requests",
+                    "{\"ok\":false,\"error\":\"WAF: Rate limit exceeded\"}",
+                ));
             }
         }
     }
@@ -205,12 +223,19 @@ fn json_escape(s: &str) -> String {
 }
 
 fn result_to_json(r: &QueryResult) -> String {
-    let cols: Vec<String> = r.columns.iter().map(|c| format!("\"{}\"", json_escape(c))).collect();
+    let cols: Vec<String> = r
+        .columns
+        .iter()
+        .map(|c| format!("\"{}\"", json_escape(c)))
+        .collect();
     let rows: Vec<String> = r
         .rows
         .iter()
         .map(|row| {
-            let cells: Vec<String> = row.iter().map(|c| format!("\"{}\"", json_escape(c))).collect();
+            let cells: Vec<String> = row
+                .iter()
+                .map(|c| format!("\"{}\"", json_escape(c)))
+                .collect();
             format!("[{}]", cells.join(","))
         })
         .collect();
@@ -225,19 +250,105 @@ fn result_to_json(r: &QueryResult) -> String {
     )
 }
 
-fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mutex<HashMap<String, (u32, Instant)>>>) {
+fn handle_http(
+    mut stream: TcpStream,
+    engine: Arc<LunaEngine>,
+    rate_map: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+) {
+    const MAX_BODY_SIZE: usize = 1_048_576;
+    const MAX_HEADER_SIZE: usize = 65_536;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-    let peer_ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "unknown".into());
-    let mut buf = [0u8; 65536];
-    let Ok(n) = stream.read(&mut buf) else {
-        return;
-    };
-    if n == 0 {
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n";
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut header_end = None;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos);
+                    break;
+                }
+                if raw.len() > MAX_HEADER_SIZE {
+                    let body = "{\"ok\":false,\"error\":\"WAF: Payload too large\"}";
+                    let resp = format!(
+                        "HTTP/1.1 413 Payload Too Large\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        cors,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    if raw.is_empty() {
         return;
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let (head_part, body_part) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+
+    let head_end_idx = header_end.unwrap_or(raw.len());
+    let head_part = String::from_utf8_lossy(&raw[..head_end_idx]).into_owned();
+    let content_length: usize = head_part
+        .lines()
+        .skip(1)
+        .find_map(|l| {
+            let (name, val) = l.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    if content_length > MAX_BODY_SIZE {
+        WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
+        let body = "{\"ok\":false,\"error\":\"WAF: Payload too large\"}";
+        let resp = format!(
+            "HTTP/1.1 413 Payload Too Large\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            cors,
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let body_start = header_end.map(|pos| pos + 4).unwrap_or(raw.len());
+    while raw.len().saturating_sub(body_start) < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len().saturating_sub(body_start) > MAX_BODY_SIZE {
+                    break;
+                }
+            }
+        }
+    }
+
+    let req = String::from_utf8_lossy(&raw);
+    let body_end = if content_length > 0 {
+        (body_start + content_length).min(raw.len())
+    } else {
+        raw.len()
+    };
+    let body_part = if body_start <= body_end {
+        String::from_utf8_lossy(&raw[body_start..body_end]).into_owned()
+    } else {
+        String::new()
+    };
+
     let mut lines = head_part.lines();
     let first = lines.next().unwrap_or("");
     let parts: Vec<&str> = first.split_whitespace().collect();
@@ -246,8 +357,6 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mut
     }
     let method = parts[0];
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
-
-    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n";
 
     if let Some((waf_status, waf_body)) = waf_check(&peer_ip, path, &req, &rate_map) {
         let resp = format!(
@@ -262,7 +371,10 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mut
     }
 
     if method == "OPTIONS" {
-        let resp = format!("HTTP/1.1 204 No Content\r\n{}Connection: close\r\n\r\n", cors);
+        let resp = format!(
+            "HTTP/1.1 204 No Content\r\n{}Connection: close\r\n\r\n",
+            cors
+        );
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
@@ -278,7 +390,10 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mut
                             return hv == expected_key;
                         }
                         if hn.eq_ignore_ascii_case("authorization") {
-                            return hv.strip_prefix("Bearer ").map(|t| t.trim() == expected_key).unwrap_or(false);
+                            return hv
+                                .strip_prefix("Bearer ")
+                                .map(|t| t.trim() == expected_key)
+                                .unwrap_or(false);
                         }
                     }
                     false
@@ -301,21 +416,36 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mut
     let (status, ctype, body) = if method == "GET" && path == "/" {
         ("200 OK", "text/html; charset=utf-8", WEB_HTML.to_string())
     } else if method == "GET" && path == "/api/health" {
-        ("200 OK", "application/json", "{\"status\":\"ok\",\"engine\":\"sqlite-luna\",\"mode\":\"multiplayer\"}".to_string())
+        (
+            "200 OK",
+            "application/json",
+            "{\"status\":\"ok\",\"engine\":\"sqlite-luna\",\"mode\":\"multiplayer\"}".to_string(),
+        )
     } else if method == "POST" && path == "/api/replicate" {
-        let body_part = req.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
-        let res = engine.execute_batch(body_part);
+        let res = engine.execute_batch(&body_part);
         ("200 OK", "application/json", result_to_json(&res))
     } else if method == "GET" && path == "/api/tables" {
         let tbls = engine.list_tables();
         let items: Vec<String> = tbls
             .iter()
             .map(|(n, cols, cnt)| {
-                let c_json: Vec<String> = cols.iter().map(|c| format!("\"{}\"", json_escape(c))).collect();
-                format!("{{\"name\":\"{}\",\"columns\":[{}],\"rows\":{}}}", json_escape(n), c_json.join(","), cnt)
+                let c_json: Vec<String> = cols
+                    .iter()
+                    .map(|c| format!("\"{}\"", json_escape(c)))
+                    .collect();
+                format!(
+                    "{{\"name\":\"{}\",\"columns\":[{}],\"rows\":{}}}",
+                    json_escape(n),
+                    c_json.join(","),
+                    cnt
+                )
             })
             .collect();
-        ("200 OK", "application/json", format!("[{}]", items.join(",")))
+        (
+            "200 OK",
+            "application/json",
+            format!("[{}]", items.join(",")),
+        )
     } else if method == "GET" && path == "/api/stats" {
         let s = engine.stats();
         let json = format!(
@@ -344,10 +474,13 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mut
                 )
             })
             .collect();
-        ("200 OK", "application/json", format!("[{}]", items.join(",")))
+        (
+            "200 OK",
+            "application/json",
+            format!("[{}]", items.join(",")),
+        )
     } else if method == "POST" && path == "/api/query" {
-        let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
-        let res = engine.execute_batch(body_part);
+        let res = engine.execute_batch(&body_part);
         ("200 OK", "application/json", result_to_json(&res))
     } else {
         ("404 Not Found", "text/plain", "Not Found".to_string())
@@ -365,8 +498,13 @@ fn handle_http(mut stream: TcpStream, engine: Arc<LunaEngine>, rate_map: Arc<Mut
 }
 
 fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
     let mut writer = stream;
+    let expected_key = std::env::var("LUNA_API_KEY").unwrap_or_default();
+    let mut authenticated = expected_key.is_empty();
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
         let sql = line.trim();
@@ -374,26 +512,47 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>) {
             break;
         }
         if !sql.is_empty() {
-            let res = engine.execute_batch(sql);
-            let json = result_to_json(&res);
-            let _ = writeln!(writer, "{}", json);
-            let _ = writer.flush();
+            if !authenticated {
+                if let Some((cmd, key)) = sql.split_once(' ') {
+                    if cmd.eq_ignore_ascii_case("AUTH") && key.trim() == expected_key {
+                        authenticated = true;
+                        let _ = writeln!(writer, "{{\"ok\":true,\"message\":\"Authenticated\"}}");
+                        let _ = writer.flush();
+                        line.clear();
+                        continue;
+                    }
+                }
+                let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"Unauthorized\"}}");
+                let _ = writer.flush();
+            } else {
+                let res = engine.execute_batch(sql);
+                let json = result_to_json(&res);
+                let _ = writeln!(writer, "{}", json);
+                let _ = writer.flush();
+            }
         }
         line.clear();
     }
 }
 
 fn main() {
-    let db_path = std::env::args().nth(1).unwrap_or_else(|| "luna.db".to_string());
+    let db_path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "luna.db".to_string());
     let engine = Arc::new(LunaEngine::open(&db_path).expect("Failed to open database"));
 
     if let Ok(secs_str) = std::env::var("LUNA_AUTO_BACKUP_SECS") {
         if let Ok(secs) = secs_str.parse::<u64>() {
             if secs > 0 {
+                let backup_path = std::env::var("LUNA_AUTO_BACKUP_PATH")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "luna_auto_backup.db".to_string());
                 let bak_engine = Arc::clone(&engine);
                 thread::spawn(move || loop {
                     thread::sleep(std::time::Duration::from_secs(secs));
-                    let _ = bak_engine.execute("BACKUP 'luna_auto_backup.db'");
+                    let _ = bak_engine
+                        .execute(&format!("BACKUP '{}'", backup_path.replace('\'', "''")));
                 });
             }
         }
@@ -412,9 +571,70 @@ fn main() {
     });
 
     let tcp_listener = TcpListener::bind("0.0.0.0:7433").expect("Failed to bind TCP on 7433");
-    println!("[sqlite-luna-server] TCP Sunucu: 127.0.0.1:7433 (DB: {})", db_path);
+    println!(
+        "[sqlite-luna-server] TCP Sunucu: 127.0.0.1:7433 (DB: {})",
+        db_path
+    );
     for stream in tcp_listener.incoming().flatten() {
         let eng = Arc::clone(&engine);
         thread::spawn(move || handle_tcp_client(stream, eng));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_json_escape() {
+        assert_eq!(json_escape("hello"), "hello");
+        assert_eq!(json_escape("a\"b\\c\nd\re\tf"), "a\\\"b\\\\c\\nd\\re\\tf");
+    }
+
+    #[test]
+    fn test_result_to_json() {
+        let res = QueryResult {
+            ok: true,
+            engine_core: "OLTP",
+            elapsed_us: 42,
+            columns: vec!["id".into(), "name".into()],
+            rows: vec![vec!["1".into(), "Alice \"A\"".into()]],
+            message: "OK\nDone".into(),
+        };
+        let json = result_to_json(&res);
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains("\"engine_core\":\"OLTP\""));
+        assert!(json.contains("\"elapsed_us\":42"));
+        assert!(json.contains("\"message\":\"OK\\nDone\""));
+        assert!(json.contains("\"columns\":[\"id\",\"name\"]"));
+        assert!(json.contains("\"rows\":[[\"1\",\"Alice \\\"A\\\"\"]]"));
+    }
+
+    #[test]
+    fn test_waf_path_traversal_and_xss() {
+        let rm = Mutex::new(HashMap::new());
+        assert!(waf_check("127.0.0.1", "/api/query", "SELECT 1;", &rm).is_none());
+        let blocked = waf_check("127.0.0.1", "/%2e%2e/etc/passwd", "", &rm);
+        assert_eq!(blocked.map(|x| x.0), Some("403 Forbidden"));
+        let xss = waf_check("127.0.0.1", "/%3cscript%3ealert(1)", "", &rm);
+        assert_eq!(xss.map(|x| x.0), Some("403 Forbidden"));
+    }
+
+    #[test]
+    fn test_waf_payload_size() {
+        let rm = Mutex::new(HashMap::new());
+        let big = "a".repeat(1_048_577);
+        let blocked = waf_check("127.0.0.1", "/api/query", &big, &rm);
+        assert_eq!(blocked.map(|x| x.0), Some("413 Payload Too Large"));
+    }
+
+    #[test]
+    fn test_waf_rate_limit() {
+        let rm = Mutex::new(HashMap::new());
+        for _ in 0..120 {
+            assert!(waf_check("10.0.0.1", "/api/health", "", &rm).is_none());
+        }
+        let blocked = waf_check("10.0.0.1", "/api/health", "", &rm);
+        assert_eq!(blocked.map(|x| x.0), Some("429 Too Many Requests"));
     }
 }

@@ -2,8 +2,11 @@ package sqliteluna
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -15,14 +18,18 @@ type Client struct {
 
 func NewClient(baseURL, apiKey string) *Client {
 	return &Client{
-		BaseURL: baseURL,
+		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
 		HTTP:    &http.Client{Timeout: 10 * time.Second},
 	}
 }
 
-func (c *Client) Query(sql string) (string, error) {
-	req, err := http.NewRequest("POST", c.BaseURL+"/api/query", bytes.NewBufferString(sql))
+func (c *Client) request(method, path, body string) (string, error) {
+	var bodyReader io.Reader
+	if body != "" {
+		bodyReader = bytes.NewBufferString(body)
+	}
+	req, err := http.NewRequest(method, c.BaseURL+path, bodyReader)
 	if err != nil {
 		return "", err
 	}
@@ -37,4 +44,28 @@ func (c *Client) Query(sql string) (string, error) {
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
 	return string(b), err
+}
+
+func (c *Client) Query(sql string) (string, error) {
+	return c.request("POST", "/api/query", sql)
+}
+
+func (c *Client) Tables() (string, error) {
+	return c.request("GET", "/api/tables", "")
+}
+
+func (c *Client) Stats() (string, error) {
+	return c.request("GET", "/api/stats", "")
+}
+
+func (c *Client) VectorSearch(table string, vector []float64, topK int) (string, error) {
+	if topK <= 0 {
+		topK = 5
+	}
+	parts := make([]string, len(vector))
+	for i, v := range vector {
+		parts[i] = strconv.FormatFloat(v, 'g', -1, 64)
+	}
+	vecStr := "[" + strings.Join(parts, ", ") + "]"
+	return c.Query(fmt.Sprintf("VECTOR_SEARCH(%s, '%s', %d)", table, vecStr, topK))
 }

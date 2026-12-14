@@ -168,7 +168,10 @@ fn send_sql(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, sql: &str
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let addr = args.get(1).cloned().unwrap_or_else(|| "127.0.0.1:7433".to_string());
+    let addr = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1:7433".to_string());
     let mut stream = TcpStream::connect(&addr).unwrap_or_else(|e| {
         eprintln!("Sunucuya bağlanılamadı ({}): {}", addr, e);
         std::process::exit(1);
@@ -180,7 +183,10 @@ fn main() {
         return;
     }
 
-    println!("sqlite-luna-client bağlandı -> {} (yardım için: .help)", addr);
+    println!(
+        "sqlite-luna-client bağlandı -> {} (yardım için: .help)",
+        addr
+    );
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -215,7 +221,7 @@ fn main() {
             continue;
         }
         if trimmed.eq_ignore_ascii_case(".stats") {
-            if !send_sql(&mut stream, &mut reader, "SELECT COUNT(*) FROM users;") {
+            if !send_sql(&mut stream, &mut reader, "SHOW TABLES;") {
                 break;
             }
             continue;
