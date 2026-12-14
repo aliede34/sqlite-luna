@@ -1,0 +1,29 @@
+services:
+  luna-leader:
+    build: .
+    container_name: luna-leader
+    ports:
+      - "7432:7432"
+      - "7433:7433"
+    environment:
+      - LUNA_REPLICA_PEERS=http://luna-follower:7432
+      - LUNA_AUTO_BACKUP_SECS=300
+    volumes:
+      - luna_leader_data:/data
+    depends_on:
+      - luna-follower
+    restart: unless-stopped
+
+  luna-follower:
+    build: .
+    container_name: luna-follower
+    ports:
+      - "7434:7432"
+      - "7435:7433"
+    volumes:
+      - luna_follower_data:/data
+    restart: unless-stopped
+
+volumes:
+  luna_leader_data:
+  luna_follower_data:

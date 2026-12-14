@@ -606,3 +606,297 @@ fn test_mvcc_time_travel_and_show_versions() {
     // Non-existent version must fail
     assert!(!eng.execute("SELECT * FROM kv AS OF VERSION 999").ok);
 }
+
+#[test]
+fn test_cow_mvcc_multi_table_isolation() {
+    let tmp = TempDb::new("luna_test_cow_mvcc");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+
+    assert!(eng.execute("CREATE TABLE t1 (v)").ok); // v1
+    assert!(eng.execute("CREATE TABLE t2 (v)").ok); // v2
+    assert!(eng.execute("INSERT INTO t2 VALUES ('static')").ok); // v3
+    assert!(eng.execute("INSERT INTO t1 VALUES ('a')").ok); // v4
+    assert!(eng.execute("UPDATE t1 SET v = 'b' WHERE id = 1").ok); // v5
+
+    assert_eq!(
+        eng.execute("SELECT v FROM t1 AS OF VERSION 4").rows,
+        vec![vec!["a"]]
+    );
+    assert_eq!(
+        eng.execute("SELECT v FROM t1 AS OF VERSION 5").rows,
+        vec![vec!["b"]]
+    );
+    assert_eq!(
+        eng.execute("SELECT v FROM t2 AS OF VERSION 5").rows,
+        vec![vec!["static"]]
+    );
+}
+
+#[test]
+fn test_memory_quota_limit() {
+    struct EnvReset(&'static str);
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
+    let tmp = TempDb::new("luna_test_mem_quota");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE big (payload)").ok);
+
+    std::env::set_var("LUNA_MAX_MEMORY_MB", "1");
+    let _guard = EnvReset("LUNA_MAX_MEMORY_MB");
+
+    let chunk = "x".repeat(16 * 1024);
+    let mut hit_quota = false;
+    for _ in 0..128 {
+        let res = eng.execute(&format!("INSERT INTO big VALUES ('{}')", chunk));
+        if !res.ok {
+            assert!(
+                res.message.contains("Memory quota exceeded"),
+                "Unexpected error: {}",
+                res.message
+            );
+            hit_quota = true;
+            break;
+        }
+    }
+    assert!(
+        hit_quota,
+        "Expected LUNA_MAX_MEMORY_MB quota to be enforced"
+    );
+}
+
+#[test]
+fn test_explain_and_explain_analyze() {
+    let tmp = TempDb::new("luna_test_explain");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+
+    assert!(eng.execute("CREATE TABLE users (name, dept, emb)").ok);
+    assert!(eng.execute("CREATE TABLE depts (code, title)").ok);
+    assert!(
+        eng.execute("INSERT INTO users VALUES ('Alice', 'eng', '[1.0, 0.0]')")
+            .ok
+    );
+    assert!(
+        eng.execute("INSERT INTO users VALUES ('Bob', 'eng', '[0.0, 1.0]')")
+            .ok
+    );
+    assert!(
+        eng.execute("INSERT INTO depts VALUES ('eng', 'Engineering')")
+            .ok
+    );
+
+    let stats_before = eng.stats();
+    let e_seq = eng.execute("EXPLAIN SELECT * FROM users WHERE name = 'Alice'");
+    assert!(e_seq.ok);
+    assert!(e_seq
+        .rows
+        .iter()
+        .any(|r| r[0].contains("Seq Scan on users")));
+    let stats_after = eng.stats();
+    assert_eq!(stats_before.oltp_queries, stats_after.oltp_queries);
+    assert_eq!(stats_before.olap_queries, stats_after.olap_queries);
+
+    assert!(eng.execute("CREATE INDEX idx_uname ON users (name)").ok);
+    let e_idx = eng.execute("EXPLAIN SELECT * FROM users WHERE name = 'Alice'");
+    assert!(e_idx.ok);
+    assert!(e_idx
+        .rows
+        .iter()
+        .any(|r| r[0].contains("Index Scan on users (name)")));
+
+    let e_join = eng.execute(
+        "EXPLAIN SELECT users.name, depts.title FROM users JOIN depts ON users.dept = depts.code",
+    );
+    assert!(e_join.ok);
+    assert!(e_join
+        .rows
+        .iter()
+        .any(|r| r[0].contains("Hash Join users JOIN depts")));
+
+    let e_grp = eng.execute("EXPLAIN SELECT dept, COUNT(*) FROM users GROUP BY dept");
+    assert!(e_grp.ok);
+    assert!(e_grp.rows.iter().any(|r| r[0].contains("GroupAggregate")));
+
+    assert!(
+        eng.execute("CREATE VECTOR INDEX idx_uemb ON users (emb)")
+            .ok
+    );
+    let e_vec = eng.execute("EXPLAIN VECTOR_SEARCH(users, '[1.0, 0.0]', 1)");
+    assert!(e_vec.ok);
+    assert!(e_vec.rows[0][0].contains("HNSW Vector Search"));
+
+    let e_fts = eng.execute("EXPLAIN FULLTEXT_SEARCH(users, 'Alice', 1)");
+    assert!(e_fts.ok);
+    assert!(e_fts.rows[0][0].contains("BM25 FTS Search"));
+
+    let ea = eng.execute("EXPLAIN ANALYZE SELECT * FROM users WHERE name = 'Alice'");
+    assert!(ea.ok);
+    assert_eq!(ea.columns, vec!["plan", "actual_rows", "elapsed_us"]);
+    assert_eq!(ea.rows[0][1], "1");
+}
+
+#[test]
+fn test_constraints_and_upsert() {
+    let tmp = TempDb::new("luna_test_constraints");
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+        assert!(
+            eng.execute("CREATE TABLE depts (code TEXT PRIMARY KEY, title NOT NULL)")
+                .ok
+        );
+        assert!(
+            eng.execute("INSERT INTO depts VALUES ('eng', 'Engineering')")
+                .ok
+        );
+
+        // NOT NULL & PRIMARY KEY enforcement
+        assert!(!eng.execute("INSERT INTO depts VALUES ('', 'Sales')").ok);
+        assert!(!eng.execute("INSERT INTO depts VALUES ('sales', '')").ok);
+        assert!(!eng.execute("INSERT INTO depts VALUES ('eng', 'Dup')").ok);
+
+        // UNIQUE & FOREIGN KEY enforcement
+        assert!(
+            eng.execute(
+                "CREATE TABLE staff (uid TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, dept_code, FOREIGN KEY (dept_code) REFERENCES depts(code))"
+            )
+            .ok
+        );
+        assert!(
+            eng.execute("INSERT INTO staff VALUES ('u1', 'a@x.com', 'eng')")
+                .ok
+        );
+        // Duplicate UNIQUE email rejected
+        assert!(
+            !eng.execute("INSERT INTO staff VALUES ('u2', 'a@x.com', 'eng')")
+                .ok
+        );
+        // Invalid FOREIGN KEY rejected
+        assert!(
+            !eng.execute("INSERT INTO staff VALUES ('u2', 'b@x.com', 'missing')")
+                .ok
+        );
+        // UPDATE violating UNIQUE or FK rejected
+        assert!(
+            eng.execute("INSERT INTO staff VALUES ('u2', 'b@x.com', 'eng')")
+                .ok
+        );
+        assert!(
+            !eng.execute("UPDATE staff SET email = 'a@x.com' WHERE uid = 'u2'")
+                .ok
+        );
+        assert!(
+            !eng.execute("UPDATE staff SET dept_code = 'bad' WHERE uid = 'u2'")
+                .ok
+        );
+
+        // ON CONFLICT DO UPDATE
+        let ups = eng.execute(
+            "INSERT INTO staff VALUES ('u1', 'a@x.com', 'eng') ON CONFLICT (uid) DO UPDATE SET email = 'a_new@x.com'",
+        );
+        assert!(ups.ok, "UPSERT failed: {}", ups.message);
+        let sel = eng.execute("SELECT email FROM staff WHERE uid = 'u1'");
+        assert_eq!(sel.rows, vec![vec!["a_new@x.com"]]);
+
+        assert!(eng.execute("COMPACT").ok);
+    }
+
+    // Reopen after COMPACT and verify constraints persisted
+    let eng2 = LunaEngine::open(&tmp.db).expect("reopen failed");
+    assert!(
+        !eng2
+            .execute("INSERT INTO staff VALUES ('u3', 'a_new@x.com', 'eng')")
+            .ok
+    );
+}
+
+#[test]
+fn test_subqueries_and_views() {
+    let tmp = TempDb::new("luna_test_subq_views");
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+        assert!(eng.execute("CREATE TABLE depts (code, active)").ok);
+        assert!(eng.execute("INSERT INTO depts VALUES ('eng', '1')").ok);
+        assert!(eng.execute("INSERT INTO depts VALUES ('hr', '0')").ok);
+
+        assert!(eng.execute("CREATE TABLE emp (name, dept, status)").ok);
+        assert!(
+            eng.execute("INSERT INTO emp VALUES ('Alice', 'eng', 'ok')")
+                .ok
+        );
+        assert!(eng.execute("INSERT INTO emp VALUES ('Bob', 'hr', 'ok')").ok);
+        assert!(
+            eng.execute("INSERT INTO emp VALUES ('Cara', 'eng', 'ok')")
+                .ok
+        );
+
+        // SELECT with IN (SELECT ...)
+        let s = eng.execute(
+            "SELECT name FROM emp WHERE dept IN (SELECT code FROM depts WHERE active = '1') ORDER BY name ASC",
+        );
+        assert!(s.ok, "Subquery SELECT failed: {}", s.message);
+        assert_eq!(s.rows, vec![vec!["Alice"], vec!["Cara"]]);
+
+        // UPDATE with IN (SELECT ...)
+        let u = eng.execute(
+            "UPDATE emp SET status = 'inactive' WHERE dept IN (SELECT code FROM depts WHERE active = '0')",
+        );
+        assert!(u.ok, "Subquery UPDATE failed: {}", u.message);
+        assert_eq!(
+            eng.execute("SELECT status FROM emp WHERE name = 'Bob'")
+                .rows,
+            vec![vec!["inactive"]]
+        );
+
+        // CREATE VIEW & SELECT FROM view
+        assert!(
+            eng.execute("CREATE VIEW active_emp AS SELECT name, dept FROM emp WHERE status = 'ok'")
+                .ok
+        );
+        let v_all = eng.execute("SELECT * FROM active_emp ORDER BY name ASC");
+        assert!(v_all.ok, "SELECT FROM view failed: {}", v_all.message);
+        assert_eq!(v_all.columns, vec!["name", "dept"]);
+        assert_eq!(v_all.rows, vec![vec!["Alice", "eng"], vec!["Cara", "eng"]]);
+
+        // DELETE with IN (SELECT ...)
+        let d = eng
+            .execute("DELETE FROM emp WHERE dept IN (SELECT code FROM depts WHERE active = '0')");
+        assert!(d.ok);
+        assert_eq!(eng.execute("SELECT COUNT(*) FROM emp").rows[0][0], "2");
+    }
+
+    // Reopen and verify view persisted in WAL, then DROP VIEW
+    let eng2 = LunaEngine::open(&tmp.db).expect("reopen failed");
+    let v_persisted = eng2.execute("SELECT name FROM active_emp LIMIT 1");
+    assert!(v_persisted.ok);
+    assert_eq!(v_persisted.rows.len(), 1);
+    assert!(eng2.execute("DROP VIEW active_emp").ok);
+    assert!(!eng2.execute("SELECT * FROM active_emp").ok);
+}
+
+#[test]
+fn test_group_commit_mode() {
+    struct EnvReset(&'static str);
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
+    let tmp = TempDb::new("luna_test_group_commit");
+    std::env::set_var("LUNA_GROUP_COMMIT_MS", "50");
+    let _guard = EnvReset("LUNA_GROUP_COMMIT_MS");
+
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+        assert!(eng.execute("CREATE TABLE gc (v)").ok);
+        for i in 0..10 {
+            assert!(eng.execute(&format!("INSERT INTO gc VALUES ('{}')", i)).ok);
+        }
+    }
+
+    let eng2 = LunaEngine::open(&tmp.db).expect("reopen failed");
+    assert_eq!(eng2.execute("SELECT COUNT(*) FROM gc").rows[0][0], "10");
+}

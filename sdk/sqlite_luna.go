@@ -69,3 +69,15 @@ func (c *Client) VectorSearch(table string, vector []float64, topK int) (string,
 	vecStr := "[" + strings.Join(parts, ", ") + "]"
 	return c.Query(fmt.Sprintf("VECTOR_SEARCH(%s, '%s', %d)", table, vecStr, topK))
 }
+
+func (c *Client) FulltextSearch(table, query string, topK int) (string, error) {
+	if topK <= 0 {
+		topK = 5
+	}
+	safeQuery := strings.ReplaceAll(query, "'", "''")
+	return c.Query(fmt.Sprintf("FULLTEXT_SEARCH(%s, '%s', %d)", table, safeQuery, topK))
+}
+
+func (c *Client) Explain(sql string) (string, error) {
+	return c.Query("EXPLAIN " + sql)
+}

@@ -28,3 +28,10 @@ class LunaClient:
     def vector_search(self, table, vector, top_k=5):
         vec_str = "[" + ", ".join(str(x) for x in vector) + "]"
         return self.query(f"VECTOR_SEARCH({table}, '{vec_str}', {top_k})")
+
+    def fulltext_search(self, table, query, top_k=5):
+        safe_query = query.replace("'", "''")
+        return self.query(f"FULLTEXT_SEARCH({table}, '{safe_query}', {top_k})")
+
+    def explain(self, sql):
+        return self.query(f"EXPLAIN {sql}")
