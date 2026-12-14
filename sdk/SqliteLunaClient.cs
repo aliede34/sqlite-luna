@@ -1,4 +1,6 @@
 using System;
+using System.Globalization;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Threading.Tasks;
@@ -17,18 +19,40 @@ namespace SqliteLuna
             _apiKey = apiKey;
         }
 
-        public async Task<string> QueryAsync(string sql)
+        private async Task<string> RequestAsync(HttpMethod method, string path, string? body = null)
         {
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/api/query")
+            using var req = new HttpRequestMessage(method, $"{_baseUrl}{path}");
+            if (body != null)
             {
-                Content = new StringContent(sql, Encoding.UTF8, "text/plain")
-            };
+                req.Content = new StringContent(body, Encoding.UTF8, "text/plain");
+            }
             if (!string.IsNullOrEmpty(_apiKey))
                 req.Headers.Add("X-API-Key", _apiKey);
 
             using var resp = await _http.SendAsync(req);
             resp.EnsureSuccessStatusCode();
             return await resp.Content.ReadAsStringAsync();
+        }
+
+        public Task<string> QueryAsync(string sql)
+        {
+            return RequestAsync(HttpMethod.Post, "/api/query", sql);
+        }
+
+        public Task<string> TablesAsync()
+        {
+            return RequestAsync(HttpMethod.Get, "/api/tables");
+        }
+
+        public Task<string> StatsAsync()
+        {
+            return RequestAsync(HttpMethod.Get, "/api/stats");
+        }
+
+        public Task<string> VectorSearchAsync(string table, double[] vector, int topK = 5)
+        {
+            var vecStr = "[" + string.Join(", ", vector.Select(v => v.ToString(CultureInfo.InvariantCulture))) + "]";
+            return QueryAsync($"VECTOR_SEARCH({table}, '{vecStr}', {topK})");
         }
     }
 }

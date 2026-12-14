@@ -1,0 +1,6 @@
+/target/
+*.db
+*.wal
+*.tmp
+.DS_Store
+__pycache__/
