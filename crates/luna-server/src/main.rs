@@ -3,12 +3,18 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
 static WAF_BLOCKED: AtomicU64 = AtomicU64::new(0);
 static REPLICATION_ERRORS: AtomicU64 = AtomicU64::new(0);
+static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static START_TIME: OnceLock<Instant> = OnceLock::new();
+
+fn uptime_seconds() -> u64 {
+    START_TIME.get_or_init(Instant::now).elapsed().as_secs()
+}
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -146,6 +152,8 @@ fn format_metrics(engine: &LunaEngine) -> String {
     let s = engine.stats();
     let waf = WAF_BLOCKED.load(Ordering::Relaxed);
     let rep_err = REPLICATION_ERRORS.load(Ordering::Relaxed);
+    let http_reqs = HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed);
+    let uptime = uptime_seconds();
     format!(
         "# HELP luna_oltp_queries_total Total OLTP queries executed\n\
          # TYPE luna_oltp_queries_total counter\n\
@@ -167,8 +175,22 @@ fn format_metrics(engine: &LunaEngine) -> String {
          luna_rows_total {}\n\
          # HELP luna_replication_errors_total Total replication errors\n\
          # TYPE luna_replication_errors_total counter\n\
-         luna_replication_errors_total {}\n",
-        s.oltp_queries, s.olap_queries, s.wal_writes, waf, s.table_count, s.total_rows, rep_err
+         luna_replication_errors_total {}\n\
+         # HELP luna_http_requests_total Total HTTP requests handled\n\
+         # TYPE luna_http_requests_total counter\n\
+         luna_http_requests_total {}\n\
+         # HELP luna_uptime_seconds Server uptime in seconds\n\
+         # TYPE luna_uptime_seconds gauge\n\
+         luna_uptime_seconds {}\n",
+        s.oltp_queries,
+        s.olap_queries,
+        s.wal_writes,
+        waf,
+        s.table_count,
+        s.total_rows,
+        rep_err,
+        http_reqs,
+        uptime
     )
 }
 
@@ -413,11 +435,31 @@ fn result_to_json(r: &QueryResult) -> String {
     )
 }
 
+fn should_keep_alive(head_part: &str) -> bool {
+    let first_line = head_part.lines().next().unwrap_or("");
+    let is_http_1_0 = first_line.contains("HTTP/1.0");
+    for line in head_part.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("connection") {
+                let val_lower = val.trim().to_ascii_lowercase();
+                if val_lower.split(',').any(|t| t.trim() == "close") {
+                    return false;
+                }
+                if val_lower.split(',').any(|t| t.trim() == "keep-alive") {
+                    return true;
+                }
+            }
+        }
+    }
+    !is_http_1_0
+}
+
 fn handle_http(
     mut stream: TcpStream,
     engine: Arc<LunaEngine>,
     rate_map: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     replica_peers: Arc<Vec<String>>,
+    workers: usize,
 ) {
     const MAX_BODY_SIZE: usize = 1_048_576;
     const MAX_HEADER_SIZE: usize = 65_536;
@@ -431,243 +473,265 @@ fn handle_http(
 
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut header_end = None;
+
     loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos);
-                    break;
+        let mut header_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+        while header_end.is_none() {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos);
+                        break;
+                    }
+                    if raw.len() > MAX_HEADER_SIZE {
+                        let body = "{\"ok\":false,\"error\":\"WAF: Payload too large\"}";
+                        let resp = format!(
+                            "HTTP/1.1 413 Payload Too Large\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            cors,
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
                 }
-                if raw.len() > MAX_HEADER_SIZE {
-                    let body = "{\"ok\":false,\"error\":\"WAF: Payload too large\"}";
-                    let resp = format!(
-                        "HTTP/1.1 413 Payload Too Large\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        cors,
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    return;
-                }
+                Err(_) => return,
             }
-            Err(_) => return,
         }
-    }
-    if raw.is_empty() {
-        return;
-    }
+        if raw.is_empty() {
+            return;
+        }
 
-    let head_end_idx = header_end.unwrap_or(raw.len());
-    let head_part = String::from_utf8_lossy(&raw[..head_end_idx]).into_owned();
-    let content_length: usize = head_part
-        .lines()
-        .skip(1)
-        .find_map(|l| {
-            let (name, val) = l.split_once(':')?;
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                val.trim().parse::<usize>().ok()
-            } else {
-                None
+        let head_end_idx = header_end.unwrap_or(raw.len());
+        let head_part = String::from_utf8_lossy(&raw[..head_end_idx]).into_owned();
+        let content_length: usize = head_part
+            .lines()
+            .skip(1)
+            .find_map(|l| {
+                let (name, val) = l.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        if content_length > MAX_BODY_SIZE {
+            WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
+            let body = "{\"ok\":false,\"error\":\"WAF: Payload too large\"}";
+            let resp = format!(
+                "HTTP/1.1 413 Payload Too Large\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cors,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+
+        let body_start = header_end.map(|pos| pos + 4).unwrap_or(raw.len());
+        while raw.len().saturating_sub(body_start) < content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.len().saturating_sub(body_start) > MAX_BODY_SIZE {
+                        break;
+                    }
+                }
             }
-        })
-        .unwrap_or(0);
+        }
 
-    if content_length > MAX_BODY_SIZE {
-        WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
-        let body = "{\"ok\":false,\"error\":\"WAF: Payload too large\"}";
+        let body_end = if content_length > 0 {
+            (body_start + content_length).min(raw.len())
+        } else {
+            body_start.min(raw.len())
+        };
+        let req = String::from_utf8_lossy(&raw[..body_end]).into_owned();
+        let body_part = if body_start <= body_end {
+            String::from_utf8_lossy(&raw[body_start..body_end]).into_owned()
+        } else {
+            String::new()
+        };
+        raw.drain(..body_end);
+
+        let mut lines = head_part.lines();
+        let first = lines.next().unwrap_or("");
+        let parts: Vec<&str> = first.split_whitespace().collect();
+        if parts.len() < 2 {
+            return;
+        }
+        let method = parts[0];
+        let path = parts[1].split('?').next().unwrap_or(parts[1]);
+
+        HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let keep_alive = should_keep_alive(&head_part);
+        let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+
+        if let Some((waf_status, waf_body)) = waf_check(&peer_ip, path, &req, &rate_map) {
+            let resp = format!(
+                "HTTP/1.1 {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                waf_status,
+                cors,
+                waf_body.len(),
+                waf_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+
+        if method == "OPTIONS" {
+            let resp = format!(
+                "HTTP/1.1 204 No Content\r\n{}Connection: {}\r\n\r\n",
+                cors, conn_hdr
+            );
+            if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+            if !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        if path.starts_with("/api/") {
+            if let Ok(expected_key) = std::env::var("LUNA_API_KEY") {
+                if !expected_key.is_empty() {
+                    let authorized = head_part.lines().skip(1).any(|l| {
+                        if let Some((hname, hval)) = l.split_once(':') {
+                            let hn = hname.trim();
+                            let hv = hval.trim();
+                            if hn.eq_ignore_ascii_case("x-api-key") {
+                                return hv == expected_key;
+                            }
+                            if hn.eq_ignore_ascii_case("authorization") {
+                                return hv
+                                    .strip_prefix("Bearer ")
+                                    .map(|t| t.trim() == expected_key)
+                                    .unwrap_or(false);
+                            }
+                        }
+                        false
+                    });
+                    if !authorized {
+                        let body = "{\"ok\":false,\"error\":\"Unauthorized\"}";
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            cors,
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
+                }
+            }
+        }
+
+        let (status, ctype, body) = if method == "GET" && path == "/" {
+            ("200 OK", "text/html; charset=utf-8", WEB_HTML.to_string())
+        } else if method == "GET" && path == "/metrics" {
+            (
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                format_metrics(&engine),
+            )
+        } else if method == "GET" && path == "/api/health" {
+            (
+                "200 OK",
+                "application/json",
+                format!(
+                    "{{\"status\":\"ok\",\"engine\":\"sqlite-luna\",\"mode\":\"multiplayer\",\"workers\":{}}}",
+                    workers
+                ),
+            )
+        } else if method == "POST" && path == "/api/replicate" {
+            let res = engine.execute_batch(&body_part);
+            ("200 OK", "application/json", result_to_json(&res))
+        } else if method == "GET" && path == "/api/tables" {
+            let tbls = engine.list_tables();
+            let items: Vec<String> = tbls
+                .iter()
+                .map(|(n, cols, cnt)| {
+                    let c_json: Vec<String> = cols
+                        .iter()
+                        .map(|c| format!("\"{}\"", json_escape(c)))
+                        .collect();
+                    format!(
+                        "{{\"name\":\"{}\",\"columns\":[{}],\"rows\":{}}}",
+                        json_escape(n),
+                        c_json.join(","),
+                        cnt
+                    )
+                })
+                .collect();
+            (
+                "200 OK",
+                "application/json",
+                format!("[{}]", items.join(",")),
+            )
+        } else if method == "GET" && path == "/api/stats" {
+            let s = engine.stats();
+            let json = format!(
+                "{{\"db_path\":\"{}\",\"table_count\":{},\"total_rows\":{},\"oltp_queries\":{},\"olap_queries\":{},\"wal_writes\":{}}}",
+                json_escape(&s.db_path),
+                s.table_count,
+                s.total_rows,
+                s.oltp_queries,
+                s.olap_queries,
+                s.wal_writes
+            );
+            ("200 OK", "application/json", json)
+        } else if method == "GET" && path == "/api/history" {
+            let hist = engine.get_history();
+            let items: Vec<String> = hist
+                .iter()
+                .rev()
+                .map(|h| {
+                    format!(
+                        "{{\"sql\":\"{}\",\"engine_core\":\"{}\",\"elapsed_us\":{},\"ok\":{},\"message\":\"{}\"}}",
+                        json_escape(&h.sql),
+                        json_escape(&h.engine_core),
+                        h.elapsed_us,
+                        h.ok,
+                        json_escape(&h.message)
+                    )
+                })
+                .collect();
+            (
+                "200 OK",
+                "application/json",
+                format!("[{}]", items.join(",")),
+            )
+        } else if method == "POST" && path == "/api/query" {
+            let res = engine.execute_batch(&body_part);
+            if res.ok {
+                replicate_to_peers(&replica_peers, &body_part);
+            }
+            ("200 OK", "application/json", result_to_json(&res))
+        } else {
+            ("404 Not Found", "text/plain", "Not Found".to_string())
+        };
+
         let resp = format!(
-            "HTTP/1.1 413 Payload Too Large\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {}\r\n{}Content-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
+            status,
             cors,
+            ctype,
             body.len(),
+            conn_hdr,
             body
         );
-        let _ = stream.write_all(resp.as_bytes());
-        return;
-    }
-
-    let body_start = header_end.map(|pos| pos + 4).unwrap_or(raw.len());
-    while raw.len().saturating_sub(body_start) < content_length {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if raw.len().saturating_sub(body_start) > MAX_BODY_SIZE {
-                    break;
-                }
-            }
+        if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+        if !keep_alive {
+            return;
         }
     }
-
-    let req = String::from_utf8_lossy(&raw);
-    let body_end = if content_length > 0 {
-        (body_start + content_length).min(raw.len())
-    } else {
-        raw.len()
-    };
-    let body_part = if body_start <= body_end {
-        String::from_utf8_lossy(&raw[body_start..body_end]).into_owned()
-    } else {
-        String::new()
-    };
-
-    let mut lines = head_part.lines();
-    let first = lines.next().unwrap_or("");
-    let parts: Vec<&str> = first.split_whitespace().collect();
-    if parts.len() < 2 {
-        return;
-    }
-    let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
-
-    if let Some((waf_status, waf_body)) = waf_check(&peer_ip, path, &req, &rate_map) {
-        let resp = format!(
-            "HTTP/1.1 {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            waf_status,
-            cors,
-            waf_body.len(),
-            waf_body
-        );
-        let _ = stream.write_all(resp.as_bytes());
-        return;
-    }
-
-    if method == "OPTIONS" {
-        let resp = format!(
-            "HTTP/1.1 204 No Content\r\n{}Connection: close\r\n\r\n",
-            cors
-        );
-        let _ = stream.write_all(resp.as_bytes());
-        return;
-    }
-
-    if path.starts_with("/api/") {
-        if let Ok(expected_key) = std::env::var("LUNA_API_KEY") {
-            if !expected_key.is_empty() {
-                let authorized = head_part.lines().skip(1).any(|l| {
-                    if let Some((hname, hval)) = l.split_once(':') {
-                        let hn = hname.trim();
-                        let hv = hval.trim();
-                        if hn.eq_ignore_ascii_case("x-api-key") {
-                            return hv == expected_key;
-                        }
-                        if hn.eq_ignore_ascii_case("authorization") {
-                            return hv
-                                .strip_prefix("Bearer ")
-                                .map(|t| t.trim() == expected_key)
-                                .unwrap_or(false);
-                        }
-                    }
-                    false
-                });
-                if !authorized {
-                    let body = "{\"ok\":false,\"error\":\"Unauthorized\"}";
-                    let resp = format!(
-                        "HTTP/1.1 401 Unauthorized\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        cors,
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    return;
-                }
-            }
-        }
-    }
-
-    let (status, ctype, body) = if method == "GET" && path == "/" {
-        ("200 OK", "text/html; charset=utf-8", WEB_HTML.to_string())
-    } else if method == "GET" && path == "/metrics" {
-        (
-            "200 OK",
-            "text/plain; version=0.0.4; charset=utf-8",
-            format_metrics(&engine),
-        )
-    } else if method == "GET" && path == "/api/health" {
-        (
-            "200 OK",
-            "application/json",
-            "{\"status\":\"ok\",\"engine\":\"sqlite-luna\",\"mode\":\"multiplayer\"}".to_string(),
-        )
-    } else if method == "POST" && path == "/api/replicate" {
-        let res = engine.execute_batch(&body_part);
-        ("200 OK", "application/json", result_to_json(&res))
-    } else if method == "GET" && path == "/api/tables" {
-        let tbls = engine.list_tables();
-        let items: Vec<String> = tbls
-            .iter()
-            .map(|(n, cols, cnt)| {
-                let c_json: Vec<String> = cols
-                    .iter()
-                    .map(|c| format!("\"{}\"", json_escape(c)))
-                    .collect();
-                format!(
-                    "{{\"name\":\"{}\",\"columns\":[{}],\"rows\":{}}}",
-                    json_escape(n),
-                    c_json.join(","),
-                    cnt
-                )
-            })
-            .collect();
-        (
-            "200 OK",
-            "application/json",
-            format!("[{}]", items.join(",")),
-        )
-    } else if method == "GET" && path == "/api/stats" {
-        let s = engine.stats();
-        let json = format!(
-            "{{\"db_path\":\"{}\",\"table_count\":{},\"total_rows\":{},\"oltp_queries\":{},\"olap_queries\":{},\"wal_writes\":{}}}",
-            json_escape(&s.db_path),
-            s.table_count,
-            s.total_rows,
-            s.oltp_queries,
-            s.olap_queries,
-            s.wal_writes
-        );
-        ("200 OK", "application/json", json)
-    } else if method == "GET" && path == "/api/history" {
-        let hist = engine.get_history();
-        let items: Vec<String> = hist
-            .iter()
-            .rev()
-            .map(|h| {
-                format!(
-                    "{{\"sql\":\"{}\",\"engine_core\":\"{}\",\"elapsed_us\":{},\"ok\":{},\"message\":\"{}\"}}",
-                    json_escape(&h.sql),
-                    json_escape(&h.engine_core),
-                    h.elapsed_us,
-                    h.ok,
-                    json_escape(&h.message)
-                )
-            })
-            .collect();
-        (
-            "200 OK",
-            "application/json",
-            format!("[{}]", items.join(",")),
-        )
-    } else if method == "POST" && path == "/api/query" {
-        let res = engine.execute_batch(&body_part);
-        if res.ok {
-            replicate_to_peers(&replica_peers, &body_part);
-        }
-        ("200 OK", "application/json", result_to_json(&res))
-    } else {
-        ("404 Not Found", "text/plain", "Not Found".to_string())
-    };
-
-    let resp = format!(
-        "HTTP/1.1 {}\r\n{}Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        status,
-        cors,
-        ctype,
-        body.len(),
-        body
-    );
-    let _ = stream.write_all(resp.as_bytes());
 }
 
 fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: Arc<Vec<String>>) {
@@ -712,6 +776,7 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: 
 }
 
 fn main() {
+    START_TIME.get_or_init(Instant::now);
     let db_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "luna.db".to_string());
@@ -767,7 +832,7 @@ fn main() {
             let eng = Arc::clone(&web_engine);
             let rm = Arc::clone(&rate_map);
             let peers = Arc::clone(&web_peers);
-            web_pool.execute(move || handle_http(stream, eng, rm, peers));
+            web_pool.execute(move || handle_http(stream, eng, rm, peers, workers));
         }
     });
 
@@ -890,7 +955,27 @@ mod tests {
         assert!(out.contains("luna_tables_count 1"));
         assert!(out.contains("luna_rows_total 1"));
         assert!(out.contains("luna_replication_errors_total "));
+        assert!(out.contains("luna_http_requests_total "));
+        assert!(out.contains("luna_uptime_seconds "));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_should_keep_alive() {
+        assert!(should_keep_alive("GET / HTTP/1.1\r\nHost: localhost"));
+        assert!(should_keep_alive(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive"
+        ));
+        assert!(!should_keep_alive(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close"
+        ));
+        assert!(!should_keep_alive(
+            "POST /api/query HTTP/1.1\r\nconnection: CLOSE"
+        ));
+        assert!(!should_keep_alive("GET / HTTP/1.0\r\nHost: localhost"));
+        assert!(should_keep_alive(
+            "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive"
+        ));
     }
 }

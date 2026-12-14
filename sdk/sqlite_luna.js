@@ -28,4 +28,13 @@ export class LunaClient {
     const vecStr = `[${vector.join(", ")}]`;
     return this.query(`VECTOR_SEARCH(${table}, '${vecStr}', ${topK})`);
   }
+
+  fulltextSearch(table, query, topK = 5) {
+    const safeQuery = String(query).replace(/'/g, "''");
+    return this.query(`FULLTEXT_SEARCH(${table}, '${safeQuery}', ${topK})`);
+  }
+
+  explain(sql) {
+    return this.query(`EXPLAIN ${sql}`);
+  }
 }

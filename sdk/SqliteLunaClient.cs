@@ -54,5 +54,16 @@ namespace SqliteLuna
             var vecStr = "[" + string.Join(", ", vector.Select(v => v.ToString(CultureInfo.InvariantCulture))) + "]";
             return QueryAsync($"VECTOR_SEARCH({table}, '{vecStr}', {topK})");
         }
+
+        public Task<string> FulltextSearchAsync(string table, string query, int topK = 5)
+        {
+            var safeQuery = query.Replace("'", "''");
+            return QueryAsync($"FULLTEXT_SEARCH({table}, '{safeQuery}', {topK})");
+        }
+
+        public Task<string> ExplainAsync(string sql)
+        {
+            return QueryAsync($"EXPLAIN {sql}");
+        }
     }
 }
