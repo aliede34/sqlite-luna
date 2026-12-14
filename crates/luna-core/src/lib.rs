@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,48 @@ fn split_sql_values(raw: &str) -> Vec<String> {
     }
     if !cur.trim().is_empty() {
         out.push(unquote_sql_val(cur.trim()));
+    }
+    out
+}
+
+fn split_sql_items_top_level(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut depth_paren = 0i32;
+
+    for ch in raw.chars() {
+        match ch {
+            '\'' if !in_dq => {
+                in_sq = !in_sq;
+                cur.push(ch);
+            }
+            '"' if !in_sq => {
+                in_dq = !in_dq;
+                cur.push(ch);
+            }
+            '(' if !in_sq && !in_dq => {
+                depth_paren += 1;
+                cur.push(ch);
+            }
+            ')' if !in_sq && !in_dq => {
+                depth_paren = (depth_paren - 1).max(0);
+                cur.push(ch);
+            }
+            ',' if !in_sq && !in_dq && depth_paren == 0 => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        out.push(t.to_string());
     }
     out
 }
@@ -150,86 +193,500 @@ fn find_keyword_outside_quotes(haystack: &str, kw_upper: &str) -> Option<usize> 
     None
 }
 
-fn find_char_outside_quotes(haystack: &str, target: char) -> Option<usize> {
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_word_outside_quotes_and_parens(haystack: &str, kw_upper: &str) -> Option<usize> {
+    let upper = haystack.to_ascii_uppercase();
+    let bytes = haystack.as_bytes();
+    let kw_len = kw_upper.len();
     let mut in_sq = false;
     let mut in_dq = false;
-    for (i, ch) in haystack.char_indices() {
-        if ch == '\'' && !in_dq {
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_dq {
             in_sq = !in_sq;
-        } else if ch == '"' && !in_sq {
+        } else if b == b'"' && !in_sq {
             in_dq = !in_dq;
-        } else if !in_sq && !in_dq && ch == target {
-            return Some(i);
+        } else if !in_sq && !in_dq {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = (depth - 1).max(0);
+            } else if depth == 0
+                && i + kw_len <= upper.len()
+                && &upper.as_bytes()[i..i + kw_len] == kw_upper.as_bytes()
+            {
+                let left_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+                let right_ok = i + kw_len == bytes.len() || !is_ident_byte(bytes[i + kw_len]);
+                if left_ok && right_ok {
+                    return Some(i);
+                }
+            }
         }
+        i += 1;
     }
     None
 }
 
-enum WhereClause {
-    Id(u64),
-    ColEq {
-        col_idx: usize,
+fn strip_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        if !(cur.starts_with('(') && cur.ends_with(')')) {
+            break;
+        }
+        let bytes = cur.as_bytes();
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut depth = 0i32;
+        let mut matched_outer = true;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\'' && !in_dq {
+                in_sq = !in_sq;
+            } else if b == b'"' && !in_sq {
+                in_dq = !in_dq;
+            } else if !in_sq && !in_dq {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 && i < bytes.len() - 1 {
+                        matched_outer = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched_outer && depth == 0 {
+            cur = cur[1..cur.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Like,
+}
+
+#[derive(Debug, Clone)]
+enum WhereTarget {
+    Id,
+    Col(usize),
+    Json { col_idx: usize, key: String },
+}
+
+#[derive(Debug, Clone)]
+enum WhereExpr {
+    And(Box<WhereExpr>, Box<WhereExpr>),
+    Or(Box<WhereExpr>, Box<WhereExpr>),
+    Compare {
+        target: WhereTarget,
+        op: CompareOp,
         val: String,
+        id_val: Option<u64>,
     },
-    JsonEq {
-        col_idx: usize,
-        key: String,
-        val: String,
+    In {
+        target: WhereTarget,
+        vals: Vec<String>,
+        id_vals: Option<Vec<u64>>,
     },
 }
 
-fn parse_where_clause(cond: &str, table: &Table) -> Result<WhereClause, String> {
-    let cond = cond.trim();
-    let Some(eq_idx) = find_char_outside_quotes(cond, '=') else {
-        return Err(format!("Invalid WHERE clause (expected '='): {}", cond));
+trait ColumnResolver {
+    fn resolve_target(&self, lhs: &str) -> Result<WhereTarget, String>;
+}
+
+struct SingleTableResolver<'a> {
+    table: &'a Table,
+}
+
+impl<'a> ColumnResolver for SingleTableResolver<'a> {
+    fn resolve_target(&self, lhs: &str) -> Result<WhereTarget, String> {
+        let lhs = lhs.trim();
+        if let Some(arrow_idx) = lhs.find("->>") {
+            let col_name = lhs[..arrow_idx].trim();
+            let key_raw = lhs[arrow_idx + 3..].trim();
+            if col_name.is_empty() || key_raw.is_empty() {
+                return Err(format!("Invalid JSON WHERE clause: {}", lhs));
+            }
+            let key = unquote_sql_val(key_raw);
+            let col_idx = self
+                .table
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(col_name))
+                .ok_or_else(|| {
+                    format!("Column '{}' not found in '{}'", col_name, self.table.name)
+                })?;
+            Ok(WhereTarget::Json { col_idx, key })
+        } else if lhs.eq_ignore_ascii_case("id") {
+            Ok(WhereTarget::Id)
+        } else {
+            let col_idx = self
+                .table
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(lhs))
+                .ok_or_else(|| format!("Column '{}' not found in '{}'", lhs, self.table.name))?;
+            Ok(WhereTarget::Col(col_idx))
+        }
+    }
+}
+
+struct JoinResolver<'a> {
+    t1_name: &'a str,
+    t1_cols: &'a [String],
+    t2_name: &'a str,
+    t2_cols: &'a [String],
+}
+
+impl<'a> JoinResolver<'a> {
+    fn resolve_col_index(&self, name: &str) -> Result<usize, String> {
+        let name = name.trim();
+        let t1_stride = 1 + self.t1_cols.len();
+        if let Some((tbl, col)) = name.split_once('.') {
+            let tbl = tbl.trim();
+            let col = col.trim();
+            if tbl.eq_ignore_ascii_case(self.t1_name) {
+                if col.eq_ignore_ascii_case("id") {
+                    return Ok(0);
+                }
+                let idx = self
+                    .t1_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(col))
+                    .ok_or_else(|| format!("Column '{}' not found in '{}'", col, self.t1_name))?;
+                return Ok(1 + idx);
+            } else if tbl.eq_ignore_ascii_case(self.t2_name) {
+                if col.eq_ignore_ascii_case("id") {
+                    return Ok(t1_stride);
+                }
+                let idx = self
+                    .t2_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(col))
+                    .ok_or_else(|| format!("Column '{}' not found in '{}'", col, self.t2_name))?;
+                return Ok(t1_stride + 1 + idx);
+            } else {
+                return Err(format!("Unknown table qualifier '{}' in JOIN", tbl));
+            }
+        }
+        if name.eq_ignore_ascii_case("id") {
+            return Ok(0);
+        }
+        if let Some(idx) = self
+            .t1_cols
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+        {
+            return Ok(1 + idx);
+        }
+        if let Some(idx) = self
+            .t2_cols
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+        {
+            return Ok(t1_stride + 1 + idx);
+        }
+        Err(format!("Column '{}' not found in JOIN tables", name))
+    }
+}
+
+impl<'a> ColumnResolver for JoinResolver<'a> {
+    fn resolve_target(&self, lhs: &str) -> Result<WhereTarget, String> {
+        let lhs = lhs.trim();
+        if let Some(arrow_idx) = lhs.find("->>") {
+            let col_name = lhs[..arrow_idx].trim();
+            let key_raw = lhs[arrow_idx + 3..].trim();
+            if col_name.is_empty() || key_raw.is_empty() {
+                return Err(format!("Invalid JSON WHERE clause: {}", lhs));
+            }
+            let key = unquote_sql_val(key_raw);
+            let col_idx = self.resolve_col_index(col_name)?;
+            Ok(WhereTarget::Json { col_idx, key })
+        } else {
+            let col_idx = self.resolve_col_index(lhs)?;
+            Ok(WhereTarget::Col(col_idx))
+        }
+    }
+}
+
+fn find_comparison_op(cond: &str) -> Option<(usize, usize, CompareOp)> {
+    let bytes = cond.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_dq {
+            in_sq = !in_sq;
+        } else if b == b'"' && !in_sq {
+            in_dq = !in_dq;
+        } else if !in_sq && !in_dq {
+            // Skip JSON operators ->> and ->
+            if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'>' {
+                    i += 3;
+                } else {
+                    i += 2;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() {
+                let two = &bytes[i..i + 2];
+                if two == b"!=" || two == b"<>" {
+                    return Some((i, i + 2, CompareOp::Ne));
+                }
+                if two == b"<=" {
+                    return Some((i, i + 2, CompareOp::Le));
+                }
+                if two == b">=" {
+                    return Some((i, i + 2, CompareOp::Ge));
+                }
+            }
+            if b == b'=' {
+                return Some((i, i + 1, CompareOp::Eq));
+            }
+            if b == b'<' {
+                return Some((i, i + 1, CompareOp::Lt));
+            }
+            if b == b'>' {
+                return Some((i, i + 1, CompareOp::Gt));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_where_expr(cond: &str, resolver: &dyn ColumnResolver) -> Result<WhereExpr, String> {
+    let cond = strip_outer_parens(cond.trim());
+    if cond.is_empty() {
+        return Err("Empty WHERE clause".into());
+    }
+
+    if let Some(or_idx) = find_word_outside_quotes_and_parens(cond, "OR") {
+        let lhs = cond[..or_idx].trim();
+        let rhs = cond[or_idx + 2..].trim();
+        if lhs.is_empty() || rhs.is_empty() {
+            return Err(format!("Invalid OR in WHERE clause: {}", cond));
+        }
+        return Ok(WhereExpr::Or(
+            Box::new(parse_where_expr(lhs, resolver)?),
+            Box::new(parse_where_expr(rhs, resolver)?),
+        ));
+    }
+
+    if let Some(and_idx) = find_word_outside_quotes_and_parens(cond, "AND") {
+        let lhs = cond[..and_idx].trim();
+        let rhs = cond[and_idx + 3..].trim();
+        if lhs.is_empty() || rhs.is_empty() {
+            return Err(format!("Invalid AND in WHERE clause: {}", cond));
+        }
+        return Ok(WhereExpr::And(
+            Box::new(parse_where_expr(lhs, resolver)?),
+            Box::new(parse_where_expr(rhs, resolver)?),
+        ));
+    }
+
+    if let Some(in_idx) = find_word_outside_quotes_and_parens(cond, "IN") {
+        let lhs = cond[..in_idx].trim();
+        let rhs = cond[in_idx + 2..].trim();
+        if lhs.is_empty() || !rhs.starts_with('(') || !rhs.ends_with(')') {
+            return Err(format!("Invalid IN clause: {}", cond));
+        }
+        let target = resolver.resolve_target(lhs)?;
+        let inner = rhs[1..rhs.len() - 1].trim();
+        if inner.is_empty() {
+            return Err(format!("Empty IN list: {}", cond));
+        }
+        let vals = split_sql_values(inner);
+        let id_vals = if matches!(target, WhereTarget::Id) {
+            let mut parsed = Vec::with_capacity(vals.len());
+            for v in &vals {
+                let id = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid id value '{}' in IN clause", v))?;
+                parsed.push(id);
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+        return Ok(WhereExpr::In {
+            target,
+            vals,
+            id_vals,
+        });
+    }
+
+    if let Some(like_idx) = find_word_outside_quotes_and_parens(cond, "LIKE") {
+        let lhs = cond[..like_idx].trim();
+        let rhs = cond[like_idx + 4..].trim();
+        if lhs.is_empty() || rhs.is_empty() {
+            return Err(format!("Invalid LIKE clause: {}", cond));
+        }
+        let target = resolver.resolve_target(lhs)?;
+        let val = unquote_sql_val(rhs);
+        return Ok(WhereExpr::Compare {
+            target,
+            op: CompareOp::Like,
+            val,
+            id_val: None,
+        });
+    }
+
+    let Some((op_start, op_end, op)) = find_comparison_op(cond) else {
+        return Err(format!("Invalid WHERE clause: {}", cond));
     };
-    let lhs = cond[..eq_idx].trim();
-    let rhs_raw = cond[eq_idx + 1..].trim();
+    let lhs = cond[..op_start].trim();
+    let rhs_raw = cond[op_end..].trim();
     if lhs.is_empty() || rhs_raw.is_empty() {
         return Err(format!("Invalid WHERE clause: {}", cond));
     }
     let val = unquote_sql_val(rhs_raw);
-    if let Some(arrow_idx) = lhs.find("->>") {
-        let col_name = lhs[..arrow_idx].trim();
-        let key_raw = lhs[arrow_idx + 3..].trim();
-        if col_name.is_empty() || key_raw.is_empty() {
-            return Err(format!("Invalid JSON WHERE clause: {}", cond));
-        }
-        let key = unquote_sql_val(key_raw);
-        let col_idx = table
-            .columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(col_name))
-            .ok_or_else(|| format!("Column '{}' not found in '{}'", col_name, table.name))?;
-        Ok(WhereClause::JsonEq { col_idx, key, val })
-    } else if lhs.eq_ignore_ascii_case("id") {
-        let id = val
-            .parse::<u64>()
-            .map_err(|_| format!("Invalid id value '{}' in WHERE clause", rhs_raw))?;
-        Ok(WhereClause::Id(id))
+    let target = resolver.resolve_target(lhs)?;
+    let id_val = if matches!(target, WhereTarget::Id) {
+        Some(
+            val.parse::<u64>()
+                .map_err(|_| format!("Invalid id value '{}' in WHERE clause", rhs_raw))?,
+        )
     } else {
-        let col_idx = table
-            .columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(lhs))
-            .ok_or_else(|| format!("Column '{}' not found in '{}'", lhs, table.name))?;
-        Ok(WhereClause::ColEq { col_idx, val })
+        None
+    };
+    Ok(WhereExpr::Compare {
+        target,
+        op,
+        val,
+        id_val,
+    })
+}
+
+fn like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let (n, m) = (t.len(), p.len());
+    let mut dp = vec![vec![false; m + 1]; n + 1];
+    dp[0][0] = true;
+    for j in 1..=m {
+        if p[j - 1] == '%' {
+            dp[0][j] = dp[0][j - 1];
+        }
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            if p[j - 1] == '%' {
+                dp[i][j] = dp[i][j - 1] || dp[i - 1][j];
+            } else if p[j - 1] == '_' || p[j - 1] == t[i - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[n][m]
+}
+
+fn compare_values(cell: &str, val: &str, op: &CompareOp) -> bool {
+    match op {
+        CompareOp::Eq => cell == val,
+        CompareOp::Ne => cell != val,
+        CompareOp::Like => like_match(cell, val),
+        CompareOp::Lt | CompareOp::Gt | CompareOp::Le | CompareOp::Ge => {
+            let ord = match (cell.trim().parse::<f64>(), val.trim().parse::<f64>()) {
+                (Ok(a), Ok(b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+                _ => cell.cmp(val),
+            };
+            match op {
+                CompareOp::Lt => ord == std::cmp::Ordering::Less,
+                CompareOp::Gt => ord == std::cmp::Ordering::Greater,
+                CompareOp::Le => ord != std::cmp::Ordering::Greater,
+                CompareOp::Ge => ord != std::cmp::Ordering::Less,
+                _ => unreachable!(),
+            }
+        }
     }
 }
 
-fn matches_where(clause: Option<&WhereClause>, id: u64, row: &[String]) -> bool {
-    match clause {
-        None => true,
-        Some(WhereClause::Id(target_id)) => id == *target_id,
-        Some(WhereClause::ColEq { col_idx, val }) => {
-            row.get(*col_idx).map(|c| c == val).unwrap_or(false)
+fn compare_u64(id: u64, target: u64, op: &CompareOp) -> bool {
+    match op {
+        CompareOp::Eq => id == target,
+        CompareOp::Ne => id != target,
+        CompareOp::Lt => id < target,
+        CompareOp::Gt => id > target,
+        CompareOp::Le => id <= target,
+        CompareOp::Ge => id >= target,
+        CompareOp::Like => like_match(&id.to_string(), &target.to_string()),
+    }
+}
+
+fn matches_where_expr(expr: Option<&WhereExpr>, id: u64, row: &[String]) -> bool {
+    let Some(e) = expr else {
+        return true;
+    };
+    match e {
+        WhereExpr::And(l, r) => {
+            matches_where_expr(Some(l), id, row) && matches_where_expr(Some(r), id, row)
         }
-        Some(WhereClause::JsonEq { col_idx, key, val }) => {
-            row.get(*col_idx)
+        WhereExpr::Or(l, r) => {
+            matches_where_expr(Some(l), id, row) || matches_where_expr(Some(r), id, row)
+        }
+        WhereExpr::Compare {
+            target,
+            op,
+            val,
+            id_val,
+        } => match target {
+            WhereTarget::Id => {
+                if let Some(tid) = id_val {
+                    compare_u64(id, *tid, op)
+                } else {
+                    compare_values(&id.to_string(), val, op)
+                }
+            }
+            WhereTarget::Col(col_idx) => row
+                .get(*col_idx)
+                .map(|c| compare_values(c, val, op))
+                .unwrap_or(false),
+            WhereTarget::Json { col_idx, key } => row
+                .get(*col_idx)
                 .and_then(|cell| extract_json_field(cell, key))
-                .as_deref()
-                == Some(val.as_str())
-        }
+                .map(|c| compare_values(&c, val, op))
+                .unwrap_or(false),
+        },
+        WhereExpr::In {
+            target,
+            vals,
+            id_vals,
+        } => match target {
+            WhereTarget::Id => {
+                if let Some(ids) = id_vals {
+                    ids.contains(&id)
+                } else {
+                    let s = id.to_string();
+                    vals.iter().any(|v| v == &s)
+                }
+            }
+            WhereTarget::Col(col_idx) => row
+                .get(*col_idx)
+                .map(|c| vals.iter().any(|v| v == c))
+                .unwrap_or(false),
+            WhereTarget::Json { col_idx, key } => row
+                .get(*col_idx)
+                .and_then(|cell| extract_json_field(cell, key))
+                .map(|c| vals.iter().any(|v| v == &c))
+                .unwrap_or(false),
+        },
     }
 }
 
@@ -262,6 +719,410 @@ fn cosine_sim(a: &[f64], b: &[f64]) -> f64 {
         0.0
     } else {
         dot / denom
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SecondaryIndex {
+    name: String,
+    table_name: String,
+    col_name: String,
+    col_idx: Option<usize>,
+    entries: HashMap<String, BTreeSet<u64>>,
+}
+
+impl SecondaryIndex {
+    fn build(name: String, table: &Table, col_name: String, col_idx: Option<usize>) -> Self {
+        let mut entries: HashMap<String, BTreeSet<u64>> = HashMap::new();
+        for (&id, row) in &table.rows {
+            let val = match col_idx {
+                None => id.to_string(),
+                Some(idx) => row.get(idx).cloned().unwrap_or_default(),
+            };
+            entries.entry(val).or_default().insert(id);
+        }
+        Self {
+            name,
+            table_name: table.name.clone(),
+            col_name,
+            col_idx,
+            entries,
+        }
+    }
+
+    fn insert_row(&mut self, id: u64, row: &[String]) {
+        let val = match self.col_idx {
+            None => id.to_string(),
+            Some(idx) => row.get(idx).cloned().unwrap_or_default(),
+        };
+        self.entries.entry(val).or_default().insert(id);
+    }
+
+    fn remove_row(&mut self, id: u64, row: &[String]) {
+        let val = match self.col_idx {
+            None => id.to_string(),
+            Some(idx) => row.get(idx).cloned().unwrap_or_default(),
+        };
+        if let Some(set) = self.entries.get_mut(&val) {
+            set.remove(&id);
+            if set.is_empty() {
+                self.entries.remove(&val);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HnswNode {
+    row_id: u64,
+    vec: Vec<f64>,
+    layers: Vec<Vec<usize>>,
+    deleted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct HnswIndex {
+    name: String,
+    table_name: String,
+    col_name: String,
+    col_idx: usize,
+    nodes: Vec<HnswNode>,
+    id_to_node: HashMap<u64, usize>,
+    entry_point: Option<usize>,
+    max_level: usize,
+    m: usize,
+    m_max0: usize,
+    ef_construction: usize,
+    ef_search: usize,
+    rng_state: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OrdDist(f64, usize);
+
+impl Eq for OrdDist {}
+
+impl Ord for OrdDist {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .partial_cmp(&other.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| self.1.cmp(&other.1))
+    }
+}
+
+impl PartialOrd for OrdDist {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl HnswIndex {
+    fn new(name: String, table_name: String, col_name: String, col_idx: usize) -> Self {
+        Self {
+            name,
+            table_name,
+            col_name,
+            col_idx,
+            nodes: Vec::new(),
+            id_to_node: HashMap::new(),
+            entry_point: None,
+            max_level: 0,
+            m: 16,
+            m_max0: 32,
+            ef_construction: 64,
+            ef_search: 64,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn build(name: String, table: &Table, col_name: String, col_idx: usize) -> Self {
+        let mut idx = Self::new(name, table.name.clone(), col_name, col_idx);
+        for (&id, row) in &table.rows {
+            if let Some(cell) = row.get(col_idx) {
+                if let Some(v) = parse_vec(cell) {
+                    idx.insert(id, v);
+                }
+            }
+        }
+        idx
+    }
+
+    fn next_random_level(&mut self) -> usize {
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((self.rng_state >> 11) as f64) / ((1u64 << 53) as f64);
+        let u = u.clamp(1e-9, 1.0 - 1e-9);
+        let ml = 1.0 / (self.m as f64).ln();
+        ((-u.ln()) * ml).floor().min(15.0) as usize
+    }
+
+    fn dist(&self, a: &[f64], b: &[f64]) -> f64 {
+        1.0 - cosine_sim(a, b)
+    }
+
+    fn search_layer(&self, query: &[f64], entry: usize, ef: usize, layer: usize) -> Vec<OrdDist> {
+        let mut visited = HashSet::new();
+        let mut candidates: BinaryHeap<Reverse<OrdDist>> = BinaryHeap::new();
+        let mut results: BinaryHeap<OrdDist> = BinaryHeap::new();
+
+        let d0 = self.dist(query, &self.nodes[entry].vec);
+        visited.insert(entry);
+        candidates.push(Reverse(OrdDist(d0, entry)));
+        results.push(OrdDist(d0, entry));
+
+        while let Some(Reverse(OrdDist(c_dist, c_idx))) = candidates.pop() {
+            let worst_dist = results.peek().map(|x| x.0).unwrap_or(f64::INFINITY);
+            if c_dist > worst_dist && results.len() >= ef {
+                break;
+            }
+            if layer < self.nodes[c_idx].layers.len() {
+                for &nb in &self.nodes[c_idx].layers[layer] {
+                    if !visited.insert(nb) {
+                        continue;
+                    }
+                    let d = self.dist(query, &self.nodes[nb].vec);
+                    let worst = results.peek().map(|x| x.0).unwrap_or(f64::INFINITY);
+                    if d < worst || results.len() < ef {
+                        candidates.push(Reverse(OrdDist(d, nb)));
+                        results.push(OrdDist(d, nb));
+                        if results.len() > ef {
+                            results.pop();
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<OrdDist> = results.into_vec();
+        out.sort();
+        out
+    }
+
+    fn insert(&mut self, row_id: u64, vec: Vec<f64>) {
+        if let Some(&old_idx) = self.id_to_node.get(&row_id) {
+            self.nodes[old_idx].deleted = true;
+        }
+        let level = self.next_random_level();
+        let new_idx = self.nodes.len();
+        self.nodes.push(HnswNode {
+            row_id,
+            vec,
+            layers: vec![Vec::new(); level + 1],
+            deleted: false,
+        });
+        self.id_to_node.insert(row_id, new_idx);
+
+        let Some(mut curr_ep) = self.entry_point else {
+            self.entry_point = Some(new_idx);
+            self.max_level = level;
+            return;
+        };
+
+        let mut curr_dist = self.dist(&self.nodes[new_idx].vec, &self.nodes[curr_ep].vec);
+        if self.max_level > level {
+            for l in (level + 1..=self.max_level).rev() {
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    if l < self.nodes[curr_ep].layers.len() {
+                        for &nb in &self.nodes[curr_ep].layers[l] {
+                            let d = self.dist(&self.nodes[new_idx].vec, &self.nodes[nb].vec);
+                            if d < curr_dist {
+                                curr_dist = d;
+                                curr_ep = nb;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let top_connect = level.min(self.max_level);
+        for l in (0..=top_connect).rev() {
+            let candidates =
+                self.search_layer(&self.nodes[new_idx].vec, curr_ep, self.ef_construction, l);
+            let m_max = if l == 0 { self.m_max0 } else { self.m };
+            let selected: Vec<usize> = candidates.iter().take(m_max).map(|x| x.1).collect();
+            self.nodes[new_idx].layers[l] = selected.clone();
+            for nb in selected {
+                if l < self.nodes[nb].layers.len() {
+                    self.nodes[nb].layers[l].push(new_idx);
+                    if self.nodes[nb].layers[l].len() > m_max {
+                        let nb_vec = self.nodes[nb].vec.clone();
+                        let mut scored: Vec<OrdDist> = self.nodes[nb].layers[l]
+                            .iter()
+                            .map(|&other| {
+                                OrdDist(self.dist(&nb_vec, &self.nodes[other].vec), other)
+                            })
+                            .collect();
+                        scored.sort();
+                        scored.truncate(m_max);
+                        self.nodes[nb].layers[l] = scored.into_iter().map(|x| x.1).collect();
+                    }
+                }
+            }
+            if let Some(first) = candidates.first() {
+                curr_ep = first.1;
+            }
+        }
+
+        if level > self.max_level {
+            self.max_level = level;
+            self.entry_point = Some(new_idx);
+        }
+    }
+
+    fn remove(&mut self, row_id: u64) {
+        if let Some(node_idx) = self.id_to_node.remove(&row_id) {
+            self.nodes[node_idx].deleted = true;
+        }
+    }
+
+    fn search(&self, query: &[f64], top_k: usize) -> Vec<(f64, u64)> {
+        if top_k == 0 || self.id_to_node.is_empty() {
+            return Vec::new();
+        }
+        let mut curr_ep = match self.entry_point {
+            Some(ep) => ep,
+            None => return Vec::new(),
+        };
+        let mut curr_dist = self.dist(query, &self.nodes[curr_ep].vec);
+        for l in (1..=self.max_level).rev() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                if l < self.nodes[curr_ep].layers.len() {
+                    for &nb in &self.nodes[curr_ep].layers[l] {
+                        let d = self.dist(query, &self.nodes[nb].vec);
+                        if d < curr_dist {
+                            curr_dist = d;
+                            curr_ep = nb;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let ef = self.ef_search.max(top_k * 2);
+        let candidates = self.search_layer(query, curr_ep, ef, 0);
+        let mut out: Vec<(f64, u64)> = candidates
+            .into_iter()
+            .filter(|OrdDist(_, idx)| !self.nodes[*idx].deleted)
+            .map(|OrdDist(_, idx)| {
+                let sim = cosine_sim(query, &self.nodes[idx].vec);
+                (sim, self.nodes[idx].row_id)
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        out.truncate(top_k);
+        out
+    }
+}
+
+fn tokenize_fts(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct FtsIndex {
+    name: String,
+    table_name: String,
+    col_name: String,
+    col_idx: usize,
+    postings: HashMap<String, HashMap<u64, usize>>,
+    doc_lengths: HashMap<u64, usize>,
+    total_len: usize,
+}
+
+impl FtsIndex {
+    fn build(name: String, table: &Table, col_name: String, col_idx: usize) -> Self {
+        let mut idx = Self {
+            name,
+            table_name: table.name.clone(),
+            col_name,
+            col_idx,
+            postings: HashMap::new(),
+            doc_lengths: HashMap::new(),
+            total_len: 0,
+        };
+        for (&id, row) in &table.rows {
+            let text = row.get(col_idx).map(|s| s.as_str()).unwrap_or("");
+            idx.insert_doc(id, text);
+        }
+        idx
+    }
+
+    fn insert_doc(&mut self, row_id: u64, text: &str) {
+        let tokens = tokenize_fts(text);
+        let len = tokens.len();
+        self.doc_lengths.insert(row_id, len);
+        self.total_len += len;
+        let mut tf_map: HashMap<String, usize> = HashMap::new();
+        for tok in tokens {
+            *tf_map.entry(tok).or_insert(0) += 1;
+        }
+        for (term, tf) in tf_map {
+            self.postings.entry(term).or_default().insert(row_id, tf);
+        }
+    }
+
+    fn remove_doc(&mut self, row_id: u64, old_text: &str) {
+        if let Some(len) = self.doc_lengths.remove(&row_id) {
+            self.total_len = self.total_len.saturating_sub(len);
+        }
+        for tok in tokenize_fts(old_text) {
+            if let Some(posting) = self.postings.get_mut(&tok) {
+                posting.remove(&row_id);
+                if posting.is_empty() {
+                    self.postings.remove(&tok);
+                }
+            }
+        }
+    }
+
+    fn search(&self, query: &str, top_k: usize) -> Vec<(f64, u64)> {
+        let n_docs = self.doc_lengths.len() as f64;
+        if n_docs == 0.0 || top_k == 0 || self.total_len == 0 {
+            return Vec::new();
+        }
+        let avgdl = (self.total_len as f64) / n_docs;
+        let k1 = 1.5f64;
+        let b = 0.75f64;
+
+        let mut scores: HashMap<u64, f64> = HashMap::new();
+        for q in tokenize_fts(query) {
+            let Some(posting) = self.postings.get(&q) else {
+                continue;
+            };
+            let df = posting.len() as f64;
+            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+            for (&doc_id, &tf) in posting {
+                let dl = *self.doc_lengths.get(&doc_id).unwrap_or(&0) as f64;
+                let tf_f = tf as f64;
+                let denom = tf_f + k1 * (1.0 - b + b * (dl / avgdl));
+                let s = idf * (tf_f * (k1 + 1.0)) / denom;
+                *scores.entry(doc_id).or_insert(0.0) += s;
+            }
+        }
+
+        let mut out: Vec<(f64, u64)> = scores
+            .into_iter()
+            .filter(|(_, s)| *s > 0.0)
+            .map(|(id, s)| (s, id))
+            .collect();
+        out.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out.truncate(top_k);
+        out
     }
 }
 
@@ -716,6 +1577,30 @@ pub struct QueryLogEntry {
     pub message: String,
 }
 
+const MAX_MVCC_VERSIONS: usize = 64;
+
+#[derive(Debug, Clone)]
+struct EngineSnapshot {
+    tables: HashMap<String, Table>,
+    secondary_indexes: HashMap<String, SecondaryIndex>,
+    vector_indexes: HashMap<String, HnswIndex>,
+    fts_indexes: HashMap<String, FtsIndex>,
+}
+
+#[derive(Debug, Default)]
+struct TransactionState {
+    active: bool,
+    snapshot: Option<EngineSnapshot>,
+    wal_buffer: Vec<String>,
+    has_writes: bool,
+}
+
+#[derive(Debug, Default)]
+struct MvccState {
+    version: u64,
+    snapshots: VecDeque<(u64, HashMap<String, Table>)>,
+}
+
 /// Dual-Core Embedded Database Engine:
 /// - Core 1 (OLTP): Fast transactional reads/writes + WAL persistence
 /// - Core 2 (OLAP/Analytics): Parallel scans, aggregations, and stats
@@ -724,6 +1609,11 @@ pub struct LunaEngine {
     wal_path: PathBuf,
     lock_path: PathBuf,
     tables: Arc<RwLock<HashMap<String, Table>>>,
+    secondary_indexes: Arc<RwLock<HashMap<String, SecondaryIndex>>>,
+    vector_indexes: Arc<RwLock<HashMap<String, HnswIndex>>>,
+    fts_indexes: Arc<RwLock<HashMap<String, FtsIndex>>>,
+    tx_state: Arc<Mutex<TransactionState>>,
+    mvcc_state: Arc<RwLock<MvccState>>,
     wal_lock: Arc<Mutex<()>>,
     history: Arc<Mutex<Vec<QueryLogEntry>>>,
     oltp_queries: AtomicU64,
@@ -747,6 +1637,16 @@ pub struct QueryResult {
     pub message: String,
 }
 
+struct SelectParams<'a> {
+    select_expr: &'a str,
+    where_str: Option<&'a str>,
+    group_str: Option<&'a str>,
+    having_str: Option<&'a str>,
+    order_str: Option<&'a str>,
+    limit_n: Option<usize>,
+    offset_m: Option<usize>,
+}
+
 impl LunaEngine {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let db_path = path.as_ref().to_path_buf();
@@ -759,6 +1659,11 @@ impl LunaEngine {
             wal_path,
             lock_path,
             tables: Arc::new(RwLock::new(HashMap::new())),
+            secondary_indexes: Arc::new(RwLock::new(HashMap::new())),
+            vector_indexes: Arc::new(RwLock::new(HashMap::new())),
+            fts_indexes: Arc::new(RwLock::new(HashMap::new())),
+            tx_state: Arc::new(Mutex::new(TransactionState::default())),
+            mvcc_state: Arc::new(RwLock::new(MvccState::default())),
             wal_lock: Arc::new(Mutex::new(())),
             history: Arc::new(Mutex::new(Vec::new())),
             oltp_queries: AtomicU64::new(0),
@@ -776,6 +1681,47 @@ impl LunaEngine {
             .clone()
     }
 
+    fn record_mvcc_version(&self) {
+        let tables_snap = self
+            .tables
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut mvcc = self.mvcc_state.write().unwrap_or_else(|e| e.into_inner());
+        mvcc.version += 1;
+        let v = mvcc.version;
+        mvcc.snapshots.push_back((v, tables_snap));
+        while mvcc.snapshots.len() > MAX_MVCC_VERSIONS {
+            mvcc.snapshots.pop_front();
+        }
+    }
+
+    fn commit_write(&self, sql: &str, write_wal: bool) -> Result<(), String> {
+        if !write_wal {
+            return Ok(());
+        }
+        let buffered = {
+            let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
+            if tx.active {
+                if sql.contains('\n') || sql.contains('\r') {
+                    return Err(
+                        "WAL injection prevented: newlines not allowed in single-line WAL".into(),
+                    );
+                }
+                tx.wal_buffer.push(sql.to_string());
+                tx.has_writes = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !buffered {
+            self.append_wal(sql)?;
+            self.record_mvcc_version();
+        }
+        Ok(())
+    }
+
     fn replay_wal(&self) -> Result<(), String> {
         if !self.wal_path.exists() {
             return Ok(());
@@ -783,6 +1729,7 @@ impl LunaEngine {
         let file = File::open(&self.wal_path).map_err(|e| e.to_string())?;
         let reader = BufReader::new(file);
         let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
+        let mut replayed_any = false;
         for (line_no, line) in reader.lines().enumerate() {
             let line = line.map_err(|e| e.to_string())?;
             let trimmed = line.trim();
@@ -799,6 +1746,10 @@ impl LunaEngine {
                     res.message
                 ));
             }
+            replayed_any = true;
+        }
+        if replayed_any {
+            self.record_mvcc_version();
         }
         Ok(())
     }
@@ -813,6 +1764,24 @@ impl LunaEngine {
         let encoded = encode_wal_line(sql, db_key.as_deref());
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         writeln!(writer, "{}", encoded).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        let _ = writer.get_ref().sync_data();
+        self.wal_writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn append_wal_batch(&self, stmts: &[String]) -> Result<(), String> {
+        if stmts.is_empty() {
+            return Ok(());
+        }
+        let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
+        let _guard = self.wal_lock.lock().map_err(|e| e.to_string())?;
+        let file = open_secure_file(&self.wal_path, true, false)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        for stmt in stmts {
+            let encoded = encode_wal_line(stmt, db_key.as_deref());
+            writeln!(writer, "{}", encoded).map_err(|e| e.to_string())?;
+        }
         writer.flush().map_err(|e| e.to_string())?;
         let _ = writer.get_ref().sync_data();
         self.wal_writes.fetch_add(1, Ordering::Relaxed);
@@ -880,7 +1849,7 @@ impl LunaEngine {
             message: String::new(),
         };
         let mut ok_count = 0usize;
-        let mut wal_stmts: Vec<&str> = Vec::new();
+        let mut wal_stmts: Vec<String> = Vec::new();
 
         for stmt in &stmts {
             let u = stmt.to_ascii_uppercase();
@@ -889,7 +1858,8 @@ impl LunaEngine {
                 || u.starts_with("@ID=")
                 || u.starts_with("UPDATE ")
                 || u.starts_with("DELETE ")
-                || u.starts_with("DROP ");
+                || u.starts_with("DROP ")
+                || u.starts_with("ALTER ");
             if is_wal_stmt && (stmt.contains('\n') || stmt.contains('\r')) {
                 let err_res = QueryResult {
                     ok: false,
@@ -908,7 +1878,19 @@ impl LunaEngine {
             if r.ok {
                 ok_count += 1;
                 if is_wal_stmt {
-                    wal_stmts.push(stmt.as_str());
+                    let in_tx = {
+                        let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if tx.active {
+                            tx.wal_buffer.push(stmt.clone());
+                            tx.has_writes = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !in_tx {
+                        wal_stmts.push(stmt.clone());
+                    }
                 }
             } else {
                 last_res = r;
@@ -920,19 +1902,8 @@ impl LunaEngine {
         }
 
         if !wal_stmts.is_empty() {
-            let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
-            if let Ok(_guard) = self.wal_lock.lock() {
-                if let Ok(file) = open_secure_file(&self.wal_path, true, false) {
-                    let mut writer = BufWriter::with_capacity(64 * 1024, file);
-                    for stmt in &wal_stmts {
-                        let encoded = encode_wal_line(stmt, db_key.as_deref());
-                        let _ = writeln!(writer, "{}", encoded);
-                    }
-                    let _ = writer.flush();
-                    let _ = writer.get_ref().sync_data();
-                    self.wal_writes.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            let _ = self.append_wal_batch(&wal_stmts);
+            self.record_mvcc_version();
         }
 
         last_res.elapsed_us = start.elapsed().as_micros();
@@ -946,10 +1917,914 @@ impl LunaEngine {
         last_res
     }
 
+    fn build_wal_dump(&self) -> String {
+        let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+        let sec = self
+            .secondary_indexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let vec_idx = self
+            .vector_indexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let fts_idx = self.fts_indexes.read().unwrap_or_else(|e| e.into_inner());
+        let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
+        let mut buf = String::new();
+        for t in tables.values() {
+            let create_line = format!("CREATE TABLE {} ({})", t.name, t.columns.join(", "));
+            buf.push_str(&encode_wal_line(&create_line, db_key.as_deref()));
+            buf.push('\n');
+            for (id, vals) in &t.rows {
+                let quoted: Vec<String> = vals
+                    .iter()
+                    .map(|v| format!("'{}'", v.replace('\'', "''")))
+                    .collect();
+                let insert_line = format!(
+                    "@ID={} INSERT INTO {} VALUES ({})",
+                    id,
+                    t.name,
+                    quoted.join(", ")
+                );
+                buf.push_str(&encode_wal_line(&insert_line, db_key.as_deref()));
+                buf.push('\n');
+            }
+        }
+        for idx in sec.values() {
+            let line = format!(
+                "CREATE INDEX {} ON {} ({})",
+                idx.name, idx.table_name, idx.col_name
+            );
+            buf.push_str(&encode_wal_line(&line, db_key.as_deref()));
+            buf.push('\n');
+        }
+        for idx in vec_idx.values() {
+            let line = format!(
+                "CREATE VECTOR INDEX {} ON {} ({})",
+                idx.name, idx.table_name, idx.col_name
+            );
+            buf.push_str(&encode_wal_line(&line, db_key.as_deref()));
+            buf.push('\n');
+        }
+        for idx in fts_idx.values() {
+            let line = format!(
+                "CREATE FTS INDEX {} ON {} ({})",
+                idx.name, idx.table_name, idx.col_name
+            );
+            buf.push_str(&encode_wal_line(&line, db_key.as_deref()));
+            buf.push('\n');
+        }
+        buf
+    }
+
+    fn execute_select_on_table(
+        &self,
+        table: &Table,
+        params: SelectParams<'_>,
+        use_sec_index: bool,
+        engine_core: &'static str,
+        start: Instant,
+    ) -> QueryResult {
+        let SelectParams {
+            select_expr,
+            where_str,
+            group_str,
+            having_str,
+            order_str,
+            limit_n,
+            offset_m,
+        } = params;
+        let err_res = |msg: String| QueryResult {
+            ok: false,
+            engine_core,
+            elapsed_us: start.elapsed().as_micros(),
+            columns: vec![],
+            rows: vec![],
+            message: msg,
+        };
+
+        let resolver = SingleTableResolver { table };
+        let where_expr = match where_str {
+            Some(cond) => match parse_where_expr(cond, &resolver) {
+                Ok(wc) => Some(wc),
+                Err(msg) => return err_res(msg),
+            },
+            None => None,
+        };
+
+        // Fast secondary index lookup when WHERE is <col> = <val>
+        let indexed_ids: Option<Vec<u64>> = if use_sec_index {
+            if let Some(WhereExpr::Compare {
+                target: WhereTarget::Col(col_idx),
+                op: CompareOp::Eq,
+                val,
+                ..
+            }) = &where_expr
+            {
+                let sec = self
+                    .secondary_indexes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                sec.values()
+                    .find(|idx| idx.table_name == table.name && idx.col_idx == Some(*col_idx))
+                    .map(|idx| {
+                        idx.entries
+                            .get(val)
+                            .map(|s| s.iter().copied().collect())
+                            .unwrap_or_default()
+                    })
+            } else if let Some(WhereExpr::Compare {
+                target: WhereTarget::Id,
+                op: CompareOp::Eq,
+                id_val: Some(id),
+                ..
+            }) = &where_expr
+            {
+                if table.rows.contains_key(id) {
+                    Some(vec![*id])
+                } else {
+                    Some(vec![])
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let collect_matched_rows = || -> Vec<(u64, &Vec<String>)> {
+            if let Some(ref ids) = indexed_ids {
+                ids.iter()
+                    .filter_map(|id| table.rows.get(id).map(|r| (*id, r)))
+                    .collect()
+            } else {
+                table
+                    .rows
+                    .iter()
+                    .filter(|(id, vals)| matches_where_expr(where_expr.as_ref(), **id, vals))
+                    .map(|(id, vals)| (*id, vals))
+                    .collect()
+            }
+        };
+
+        // GROUP BY + HAVING
+        if let Some(group_col_raw) = group_str {
+            let group_col = group_col_raw.trim();
+            let group_col_idx: Option<usize> = if group_col.eq_ignore_ascii_case("id") {
+                None
+            } else {
+                match table
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(group_col))
+                {
+                    Some(idx) => Some(idx),
+                    None => {
+                        return err_res(format!(
+                            "Column '{}' not found in '{}'",
+                            group_col, table.name
+                        ))
+                    }
+                }
+            };
+
+            struct ParsedAgg {
+                func: String,
+                col_idx: Option<usize>,
+                is_count_star: bool,
+                out_name: String,
+            }
+
+            #[derive(Clone)]
+            enum GroupProjItem {
+                GroupKey(String),
+                Agg {
+                    func: String,
+                    col_idx: Option<usize>,
+                    is_count_star: bool,
+                    out_name: String,
+                },
+            }
+
+            let parse_agg = |item: &str| -> Result<Option<ParsedAgg>, String> {
+                let u = item.trim().to_ascii_uppercase();
+                for func in ["COUNT", "SUM", "AVG", "MIN", "MAX"] {
+                    let prefix = format!("{}(", func);
+                    if u.starts_with(&prefix) && u.ends_with(')') {
+                        let inner = item.trim()[prefix.len()..item.trim().len() - 1].trim();
+                        if func == "COUNT" && inner == "*" {
+                            return Ok(Some(ParsedAgg {
+                                func: func.to_string(),
+                                col_idx: None,
+                                is_count_star: true,
+                                out_name: "count".to_string(),
+                            }));
+                        }
+                        let cidx = if inner.eq_ignore_ascii_case("id") {
+                            None
+                        } else {
+                            Some(
+                                table
+                                    .columns
+                                    .iter()
+                                    .position(|c| c.eq_ignore_ascii_case(inner))
+                                    .ok_or_else(|| {
+                                        format!("Column '{}' not found in '{}'", inner, table.name)
+                                    })?,
+                            )
+                        };
+                        return Ok(Some(ParsedAgg {
+                            func: func.to_string(),
+                            col_idx: cidx,
+                            is_count_star: false,
+                            out_name: func.to_ascii_lowercase(),
+                        }));
+                    }
+                }
+                Ok(None)
+            };
+
+            let items = split_sql_items_top_level(select_expr);
+            if items.is_empty() {
+                return err_res("Empty SELECT list".into());
+            }
+            let mut proj_items = Vec::with_capacity(items.len());
+            for item in &items {
+                match parse_agg(item) {
+                    Ok(Some(pa)) => {
+                        proj_items.push(GroupProjItem::Agg {
+                            func: pa.func,
+                            col_idx: pa.col_idx,
+                            is_count_star: pa.is_count_star,
+                            out_name: pa.out_name,
+                        });
+                    }
+                    Ok(None) => {
+                        if item.trim().eq_ignore_ascii_case(group_col) {
+                            let cname = match group_col_idx {
+                                None => "id".to_string(),
+                                Some(idx) => table.columns[idx].clone(),
+                            };
+                            proj_items.push(GroupProjItem::GroupKey(cname));
+                        } else {
+                            return err_res(format!(
+                                "Column '{}' must appear in GROUP BY or be an aggregate",
+                                item.trim()
+                            ));
+                        }
+                    }
+                    Err(msg) => return err_res(msg),
+                }
+            }
+
+            type RowRef<'a> = (u64, &'a Vec<String>);
+            type GroupEntry<'a> = (String, Vec<RowRef<'a>>);
+            type AggParser<'a> = &'a dyn Fn(&str) -> Result<Option<ParsedAgg>, String>;
+            type AggEval<'a> = &'a dyn Fn(&[RowRef<'_>], &str, Option<usize>, bool) -> String;
+
+            let compute_agg_val = |group_rows: &[RowRef<'_>],
+                                   func: &str,
+                                   col_idx: Option<usize>,
+                                   is_count_star: bool|
+             -> String {
+                if func == "COUNT" && is_count_star {
+                    return group_rows.len().to_string();
+                }
+                if func == "COUNT" {
+                    let cnt = group_rows
+                        .iter()
+                        .filter(|(id, r)| {
+                            let s = match col_idx {
+                                None => id.to_string(),
+                                Some(idx) => r.get(idx).cloned().unwrap_or_default(),
+                            };
+                            !s.is_empty()
+                        })
+                        .count();
+                    return cnt.to_string();
+                }
+                let mut sum = 0.0f64;
+                let mut count = 0usize;
+                let mut min_num: Option<f64> = None;
+                let mut max_num: Option<f64> = None;
+                let mut min_str: Option<String> = None;
+                let mut max_str: Option<String> = None;
+
+                for (id, vals) in group_rows {
+                    let cell_str = match col_idx {
+                        None => id.to_string(),
+                        Some(idx) => vals.get(idx).cloned().unwrap_or_default(),
+                    };
+                    if let Ok(num) = cell_str.trim().parse::<f64>() {
+                        sum += num;
+                        count += 1;
+                        min_num = Some(min_num.map_or(num, |m| m.min(num)));
+                        max_num = Some(max_num.map_or(num, |m| m.max(num)));
+                    } else if !cell_str.is_empty() {
+                        min_str = Some(min_str.map_or_else(
+                            || cell_str.clone(),
+                            |m| if cell_str < m { cell_str.clone() } else { m },
+                        ));
+                        max_str = Some(max_str.map_or_else(
+                            || cell_str.clone(),
+                            |m| if cell_str > m { cell_str.clone() } else { m },
+                        ));
+                    }
+                }
+                match func {
+                    "SUM" => sum.to_string(),
+                    "AVG" => {
+                        if count == 0 {
+                            "0".to_string()
+                        } else {
+                            (sum / count as f64).to_string()
+                        }
+                    }
+                    "MIN" => min_num
+                        .map(|n| n.to_string())
+                        .or(min_str)
+                        .unwrap_or_default(),
+                    "MAX" => max_num
+                        .map(|n| n.to_string())
+                        .or(max_str)
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                }
+            };
+
+            let eval_having =
+                |cond: &str, gkey: &str, grows: &[RowRef<'_>]| -> Result<bool, String> {
+                    fn eval_node(
+                        cond: &str,
+                        gkey: &str,
+                        group_col: &str,
+                        grows: &[RowRef<'_>],
+                        parse_agg: AggParser<'_>,
+                        compute_agg_val: AggEval<'_>,
+                    ) -> Result<bool, String> {
+                        let cond = strip_outer_parens(cond.trim());
+                        if let Some(or_idx) = find_word_outside_quotes_and_parens(cond, "OR") {
+                            let l = eval_node(
+                                &cond[..or_idx],
+                                gkey,
+                                group_col,
+                                grows,
+                                parse_agg,
+                                compute_agg_val,
+                            )?;
+                            let r = eval_node(
+                                &cond[or_idx + 2..],
+                                gkey,
+                                group_col,
+                                grows,
+                                parse_agg,
+                                compute_agg_val,
+                            )?;
+                            return Ok(l || r);
+                        }
+                        if let Some(and_idx) = find_word_outside_quotes_and_parens(cond, "AND") {
+                            let l = eval_node(
+                                &cond[..and_idx],
+                                gkey,
+                                group_col,
+                                grows,
+                                parse_agg,
+                                compute_agg_val,
+                            )?;
+                            let r = eval_node(
+                                &cond[and_idx + 3..],
+                                gkey,
+                                group_col,
+                                grows,
+                                parse_agg,
+                                compute_agg_val,
+                            )?;
+                            return Ok(l && r);
+                        }
+                        let Some((op_s, op_e, op)) = find_comparison_op(cond) else {
+                            return Err(format!("Invalid HAVING clause: {}", cond));
+                        };
+                        let lhs = cond[..op_s].trim();
+                        let rhs = unquote_sql_val(cond[op_e..].trim());
+                        let lhs_val = if let Some(pa) = parse_agg(lhs)? {
+                            compute_agg_val(grows, &pa.func, pa.col_idx, pa.is_count_star)
+                        } else if lhs.eq_ignore_ascii_case(group_col) {
+                            gkey.to_string()
+                        } else {
+                            return Err(format!("Invalid expression '{}' in HAVING", lhs));
+                        };
+                        Ok(compare_values(&lhs_val, &rhs, &op))
+                    }
+                    eval_node(cond, gkey, group_col, grows, &parse_agg, &compute_agg_val)
+                };
+
+            let matched = collect_matched_rows();
+            let mut groups: Vec<GroupEntry<'_>> = Vec::new();
+            let mut group_map: HashMap<String, usize> = HashMap::new();
+            for (id, row) in matched {
+                let key = match group_col_idx {
+                    None => id.to_string(),
+                    Some(idx) => row.get(idx).cloned().unwrap_or_default(),
+                };
+                if let Some(&gidx) = group_map.get(&key) {
+                    groups[gidx].1.push((id, row));
+                } else {
+                    let gidx = groups.len();
+                    group_map.insert(key.clone(), gidx);
+                    groups.push((key, vec![(id, row)]));
+                }
+            }
+
+            let out_cols: Vec<String> = proj_items
+                .iter()
+                .map(|p| match p {
+                    GroupProjItem::GroupKey(c) => c.clone(),
+                    GroupProjItem::Agg { out_name, .. } => out_name.clone(),
+                })
+                .collect();
+
+            let mut out_rows: Vec<Vec<String>> = Vec::new();
+            for (gkey, grows) in &groups {
+                if let Some(hcond) = having_str {
+                    match eval_having(hcond, gkey, grows) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(msg) => return err_res(msg),
+                    }
+                }
+                let mut row = Vec::with_capacity(proj_items.len());
+                for p in &proj_items {
+                    match p {
+                        GroupProjItem::GroupKey(_) => row.push(gkey.clone()),
+                        GroupProjItem::Agg {
+                            func,
+                            col_idx,
+                            is_count_star,
+                            ..
+                        } => row.push(compute_agg_val(grows, func, *col_idx, *is_count_star)),
+                    }
+                }
+                out_rows.push(row);
+            }
+
+            if let Some(ord) = order_str {
+                let parts: Vec<&str> = ord.split_whitespace().collect();
+                if parts.is_empty() || parts.len() > 2 {
+                    return err_res(format!("Invalid ORDER BY clause: '{}'", ord));
+                }
+                let desc = if parts.len() == 2 {
+                    if parts[1].eq_ignore_ascii_case("DESC") {
+                        true
+                    } else if parts[1].eq_ignore_ascii_case("ASC") {
+                        false
+                    } else {
+                        return err_res(format!("Invalid ORDER BY direction: '{}'", parts[1]));
+                    }
+                } else {
+                    false
+                };
+                let Some(ord_idx) = out_cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(parts[0]))
+                else {
+                    return err_res(format!(
+                        "Column '{}' not found in GROUP BY output",
+                        parts[0]
+                    ));
+                };
+                out_rows.sort_by(|a, b| {
+                    let va = a[ord_idx].as_str();
+                    let vb = b[ord_idx].as_str();
+                    let cmp = match (va.trim().parse::<f64>(), vb.trim().parse::<f64>()) {
+                        (Ok(na), Ok(nb)) => {
+                            na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        _ => va.cmp(vb),
+                    };
+                    if desc {
+                        cmp.reverse()
+                    } else {
+                        cmp
+                    }
+                });
+            }
+
+            let skip = offset_m.unwrap_or(0);
+            let iter = out_rows.into_iter().skip(skip);
+            let final_rows: Vec<Vec<String>> = match limit_n {
+                Some(lim) => iter.take(lim).collect(),
+                None => iter.collect(),
+            };
+            let cnt = final_rows.len();
+            return QueryResult {
+                ok: true,
+                engine_core,
+                elapsed_us: start.elapsed().as_micros(),
+                columns: out_cols,
+                rows: final_rows,
+                message: format!("{} row(s) returned.", cnt),
+            };
+        }
+
+        let select_upper = select_expr.to_ascii_uppercase();
+        if select_upper.starts_with("COUNT(") && select_upper.ends_with(')') {
+            let count = collect_matched_rows().len();
+            return QueryResult {
+                ok: true,
+                engine_core,
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec!["count".into()],
+                rows: vec![vec![count.to_string()]],
+                message: "1 row returned.".into(),
+            };
+        }
+
+        if (select_upper.starts_with("SUM(")
+            || select_upper.starts_with("AVG(")
+            || select_upper.starts_with("MIN(")
+            || select_upper.starts_with("MAX("))
+            && select_upper.ends_with(')')
+        {
+            let func = &select_upper[..3];
+            let agg_col = select_expr[4..select_expr.len() - 1].trim();
+            let is_id = agg_col.eq_ignore_ascii_case("id");
+            let col_idx = if is_id {
+                None
+            } else {
+                match table
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(agg_col))
+                {
+                    Some(idx) => Some(idx),
+                    None => {
+                        return err_res(format!(
+                            "Column '{}' not found in '{}'",
+                            agg_col, table.name
+                        ));
+                    }
+                }
+            };
+
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            let mut min_num: Option<f64> = None;
+            let mut max_num: Option<f64> = None;
+            let mut min_str: Option<String> = None;
+            let mut max_str: Option<String> = None;
+
+            for (id, vals) in collect_matched_rows() {
+                let cell_str = if is_id {
+                    id.to_string()
+                } else {
+                    vals.get(col_idx.unwrap()).cloned().unwrap_or_default()
+                };
+                if let Ok(num) = cell_str.trim().parse::<f64>() {
+                    sum += num;
+                    count += 1;
+                    min_num = Some(min_num.map_or(num, |m| m.min(num)));
+                    max_num = Some(max_num.map_or(num, |m| m.max(num)));
+                } else if !cell_str.is_empty() {
+                    min_str = Some(min_str.map_or_else(
+                        || cell_str.clone(),
+                        |m| if cell_str < m { cell_str.clone() } else { m },
+                    ));
+                    max_str = Some(max_str.map_or_else(
+                        || cell_str.clone(),
+                        |m| if cell_str > m { cell_str.clone() } else { m },
+                    ));
+                }
+            }
+
+            let (out_col, out_val) = match func {
+                "SUM" => ("sum".to_string(), sum.to_string()),
+                "AVG" => (
+                    "avg".to_string(),
+                    if count == 0 {
+                        "0".to_string()
+                    } else {
+                        (sum / count as f64).to_string()
+                    },
+                ),
+                "MIN" => (
+                    "min".to_string(),
+                    min_num
+                        .map(|n| n.to_string())
+                        .or(min_str)
+                        .unwrap_or_default(),
+                ),
+                "MAX" => (
+                    "max".to_string(),
+                    max_num
+                        .map(|n| n.to_string())
+                        .or(max_str)
+                        .unwrap_or_default(),
+                ),
+                _ => unreachable!(),
+            };
+
+            return QueryResult {
+                ok: true,
+                engine_core,
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![out_col],
+                rows: vec![vec![out_val]],
+                message: "1 row returned.".into(),
+            };
+        }
+
+        // Parse projection
+        let proj_indices: Option<Vec<Option<usize>>> = if select_expr == "*" {
+            None
+        } else {
+            let mut indices = Vec::new();
+            for p in select_expr.split(',') {
+                let pname = p.trim();
+                if pname.eq_ignore_ascii_case("id") {
+                    indices.push(None);
+                } else if let Some(idx) = table
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(pname))
+                {
+                    indices.push(Some(idx));
+                } else {
+                    return err_res(format!("Column '{}' not found in '{}'", pname, table.name));
+                }
+            }
+            Some(indices)
+        };
+
+        // Parse ORDER BY
+        let order_spec: Option<(Option<usize>, bool)> = if let Some(ord) = order_str {
+            let parts: Vec<&str> = ord.split_whitespace().collect();
+            if parts.is_empty() || parts.len() > 2 {
+                return err_res(format!("Invalid ORDER BY clause: '{}'", ord));
+            }
+            let desc = if parts.len() == 2 {
+                if parts[1].eq_ignore_ascii_case("DESC") {
+                    true
+                } else if parts[1].eq_ignore_ascii_case("ASC") {
+                    false
+                } else {
+                    return err_res(format!("Invalid ORDER BY direction: '{}'", parts[1]));
+                }
+            } else {
+                false
+            };
+            if parts[0].eq_ignore_ascii_case("id") {
+                Some((None, desc))
+            } else if let Some(idx) = table
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(parts[0]))
+            {
+                Some((Some(idx), desc))
+            } else {
+                return err_res(format!(
+                    "Column '{}' not found in '{}'",
+                    parts[0], table.name
+                ));
+            }
+        } else {
+            None
+        };
+
+        let cols = match &proj_indices {
+            None => {
+                let mut c = vec!["id".to_string()];
+                c.extend(table.columns.clone());
+                c
+            }
+            Some(indices) => indices
+                .iter()
+                .map(|opt| match opt {
+                    None => "id".to_string(),
+                    Some(idx) => table.columns[*idx].clone(),
+                })
+                .collect(),
+        };
+
+        let mut matched_rows = collect_matched_rows();
+
+        if let Some((ord_col, desc)) = order_spec {
+            matched_rows.sort_by(|a, b| {
+                let cmp = match ord_col {
+                    None => a.0.cmp(&b.0),
+                    Some(idx) => {
+                        let va = a.1.get(idx).map(|s| s.as_str()).unwrap_or("");
+                        let vb = b.1.get(idx).map(|s| s.as_str()).unwrap_or("");
+                        match (va.trim().parse::<f64>(), vb.trim().parse::<f64>()) {
+                            (Ok(na), Ok(nb)) => {
+                                na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+                            }
+                            _ => va.cmp(vb),
+                        }
+                    }
+                };
+                if desc {
+                    cmp.reverse()
+                } else {
+                    cmp
+                }
+            });
+        }
+
+        let skip = offset_m.unwrap_or(0);
+        let iter = matched_rows.into_iter().skip(skip);
+        let project_row = |(id, vals): (u64, &Vec<String>)| match &proj_indices {
+            None => {
+                let mut r = vec![id.to_string()];
+                r.extend(vals.clone());
+                r
+            }
+            Some(indices) => indices
+                .iter()
+                .map(|opt| match opt {
+                    None => id.to_string(),
+                    Some(idx) => vals.get(*idx).cloned().unwrap_or_default(),
+                })
+                .collect(),
+        };
+        let rows: Vec<Vec<String>> = match limit_n {
+            Some(lim) => iter.take(lim).map(project_row).collect(),
+            None => iter.map(project_row).collect(),
+        };
+
+        let count = rows.len();
+        QueryResult {
+            ok: true,
+            engine_core,
+            elapsed_us: start.elapsed().as_micros(),
+            columns: cols,
+            rows,
+            message: format!("{} row(s) returned.", count),
+        }
+    }
+
     fn execute_internal(&self, sql: &str, write_wal: bool) -> QueryResult {
         let start = Instant::now();
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
+
+        if upper == "BEGIN" || upper == "BEGIN TRANSACTION" {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
+            if tx.active {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Transaction already active.".into(),
+                };
+            }
+            let snap = EngineSnapshot {
+                tables: self
+                    .tables
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                secondary_indexes: self
+                    .secondary_indexes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                vector_indexes: self
+                    .vector_indexes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                fts_indexes: self
+                    .fts_indexes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            };
+            tx.active = true;
+            tx.snapshot = Some(snap);
+            tx.wal_buffer.clear();
+            tx.has_writes = false;
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: "Transaction started.".into(),
+            };
+        }
+
+        if upper == "COMMIT" {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let (wal_stmts, has_writes) = {
+                let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
+                if !tx.active {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "No active transaction.".into(),
+                    };
+                }
+                let stmts = std::mem::take(&mut tx.wal_buffer);
+                let hw = tx.has_writes;
+                tx.snapshot = None;
+                tx.active = false;
+                tx.has_writes = false;
+                (stmts, hw)
+            };
+            if let Err(e) = self.append_wal_batch(&wal_stmts) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("COMMIT WAL error: {}", e),
+                };
+            }
+            if has_writes {
+                self.record_mvcc_version();
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Transaction committed ({} WAL entries).", wal_stmts.len()),
+            };
+        }
+
+        if upper == "ROLLBACK" {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let snap = {
+                let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
+                if !tx.active {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "No active transaction.".into(),
+                    };
+                }
+                tx.wal_buffer.clear();
+                tx.active = false;
+                tx.has_writes = false;
+                tx.snapshot.take()
+            };
+            if let Some(s) = snap {
+                *self.tables.write().unwrap_or_else(|e| e.into_inner()) = s.tables;
+                *self
+                    .secondary_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = s.secondary_indexes;
+                *self
+                    .vector_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = s.vector_indexes;
+                *self.fts_indexes.write().unwrap_or_else(|e| e.into_inner()) = s.fts_indexes;
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: "Transaction rolled back.".into(),
+            };
+        }
+
+        if upper == "SHOW VERSIONS" {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let mvcc = self.mvcc_state.read().unwrap_or_else(|e| e.into_inner());
+            let rows: Vec<Vec<String>> = mvcc
+                .snapshots
+                .iter()
+                .map(|(v, tbls)| {
+                    let total_rows: usize = tbls.values().map(|t| t.rows.len()).sum();
+                    vec![
+                        v.to_string(),
+                        tbls.len().to_string(),
+                        total_rows.to_string(),
+                    ]
+                })
+                .collect();
+            let cnt = rows.len();
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec!["version".into(), "tables".into(), "total_rows".into()],
+                rows,
+                message: format!("{} version(s) available.", cnt),
+            };
+        }
 
         if upper.starts_with("VECTOR_SEARCH(") && trimmed.ends_with(')') {
             self.olap_queries.fetch_add(1, Ordering::Relaxed);
@@ -970,6 +2845,9 @@ impl LunaEngine {
             let (vec_str, top_k) = if let Some(rb) = rest.find(']') {
                 let v = &rest[..=rb];
                 let k = rest[rb + 1..]
+                    .trim()
+                    .trim_start_matches('\'')
+                    .trim_start_matches('"')
                     .trim()
                     .trim_start_matches(',')
                     .trim()
@@ -1000,23 +2878,40 @@ impl LunaEngine {
                     message: format!("Table '{}' not found", table_name),
                 };
             };
-            let mut scored: Vec<(f64, u64, Vec<String>)> = Vec::new();
-            for (id, vals) in &table.rows {
-                let mut best_sim = -1.0f64;
-                for cell in vals {
-                    if let Some(v) = parse_vec(cell) {
-                        let sim = cosine_sim(&qvec, &v);
-                        if sim > best_sim {
-                            best_sim = sim;
+
+            let vec_indexes = self
+                .vector_indexes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let hnsw_opt = vec_indexes
+                .values()
+                .find(|idx| idx.table_name == table_name);
+
+            let scored: Vec<(f64, u64, Vec<String>)> = if let Some(hnsw) = hnsw_opt {
+                hnsw.search(&qvec, top_k)
+                    .into_iter()
+                    .filter_map(|(sim, id)| table.rows.get(&id).map(|vals| (sim, id, vals.clone())))
+                    .collect()
+            } else {
+                let mut brute: Vec<(f64, u64, Vec<String>)> = Vec::new();
+                for (id, vals) in &table.rows {
+                    let mut best_sim = -1.0f64;
+                    for cell in vals {
+                        if let Some(v) = parse_vec(cell) {
+                            let sim = cosine_sim(&qvec, &v);
+                            if sim > best_sim {
+                                best_sim = sim;
+                            }
                         }
                     }
+                    if best_sim >= -0.99 {
+                        brute.push((best_sim, *id, vals.clone()));
+                    }
                 }
-                if best_sim >= -0.99 {
-                    scored.push((best_sim, *id, vals.clone()));
-                }
-            }
-            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            scored.truncate(top_k);
+                brute.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                brute.truncate(top_k);
+                brute
+            };
 
             let mut cols = vec!["id".to_string(), "similarity".to_string()];
             cols.extend(table.columns.clone());
@@ -1039,35 +2934,97 @@ impl LunaEngine {
             };
         }
 
+        if upper.starts_with("FULLTEXT_SEARCH(") && trimmed.ends_with(')') {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let inner = &trimmed[16..trimmed.len() - 1];
+            let items = split_sql_items_top_level(inner);
+            if items.len() < 2 {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Usage: FULLTEXT_SEARCH(table, 'query', 5)".into(),
+                };
+            }
+            let table_name = unquote_sql_val(&items[0]);
+            let query_str = unquote_sql_val(&items[1]);
+            let top_k = items
+                .get(2)
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(5);
+
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let Some(table) = tables.get(&table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            };
+
+            let fts_indexes = self.fts_indexes.read().unwrap_or_else(|e| e.into_inner());
+            let fts_opt = fts_indexes
+                .values()
+                .find(|idx| idx.table_name == table_name);
+
+            let scored: Vec<(f64, u64)> = if let Some(fts) = fts_opt {
+                fts.search(&query_str, top_k)
+            } else {
+                let mut temp_fts = FtsIndex {
+                    name: String::new(),
+                    table_name: table.name.clone(),
+                    col_name: String::new(),
+                    col_idx: 0,
+                    postings: HashMap::new(),
+                    doc_lengths: HashMap::new(),
+                    total_len: 0,
+                };
+                for (&id, row) in &table.rows {
+                    temp_fts.insert_doc(id, &row.join(" "));
+                }
+                temp_fts.search(&query_str, top_k)
+            };
+
+            let mut cols = vec!["id".to_string(), "score".to_string()];
+            cols.extend(table.columns.clone());
+            let rows: Vec<Vec<String>> = scored
+                .into_iter()
+                .filter_map(|(score, id)| {
+                    table.rows.get(&id).map(|vals| {
+                        let mut r = vec![id.to_string(), format!("{:.4}", score)];
+                        r.extend(vals.clone());
+                        r
+                    })
+                })
+                .collect();
+            let cnt = rows.len();
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: cols,
+                rows,
+                message: format!("{} full-text match(es) returned.", cnt),
+            };
+        }
+
         if upper == "COMPACT" || upper == "CHECKPOINT" {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             let _guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let buf = self.build_wal_dump();
+            let row_count: usize = self
+                .tables
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|t| t.rows.len())
+                .sum();
             let tmp_path = PathBuf::from(format!("{}.tmp", self.wal_path.display()));
-            let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
-            let mut buf = String::new();
-            let mut row_count = 0usize;
-            for t in tables.values() {
-                let create_line = format!("CREATE TABLE {} ({})", t.name, t.columns.join(", "));
-                buf.push_str(&encode_wal_line(&create_line, db_key.as_deref()));
-                buf.push('\n');
-                for (id, vals) in &t.rows {
-                    let quoted: Vec<String> = vals
-                        .iter()
-                        .map(|v| format!("'{}'", v.replace('\'', "''")))
-                        .collect();
-                    let insert_line = format!(
-                        "@ID={} INSERT INTO {} VALUES ({})",
-                        id,
-                        t.name,
-                        quoted.join(", ")
-                    );
-                    buf.push_str(&encode_wal_line(&insert_line, db_key.as_deref()));
-                    buf.push('\n');
-                    row_count += 1;
-                }
-            }
-            drop(tables);
             if let Ok(mut f) = open_secure_file(&tmp_path, false, true) {
                 let _ = f.write_all(buf.as_bytes());
                 let _ = f.sync_data();
@@ -1104,31 +3061,14 @@ impl LunaEngine {
                 };
             }
             let _guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
-            let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
-            let mut buf = String::new();
-            let mut row_count = 0usize;
-            for t in tables.values() {
-                let create_line = format!("CREATE TABLE {} ({})", t.name, t.columns.join(", "));
-                buf.push_str(&encode_wal_line(&create_line, db_key.as_deref()));
-                buf.push('\n');
-                for (id, vals) in &t.rows {
-                    let quoted: Vec<String> = vals
-                        .iter()
-                        .map(|v| format!("'{}'", v.replace('\'', "''")))
-                        .collect();
-                    let insert_line = format!(
-                        "@ID={} INSERT INTO {} VALUES ({})",
-                        id,
-                        t.name,
-                        quoted.join(", ")
-                    );
-                    buf.push_str(&encode_wal_line(&insert_line, db_key.as_deref()));
-                    buf.push('\n');
-                    row_count += 1;
-                }
-            }
-            drop(tables);
+            let buf = self.build_wal_dump();
+            let row_count: usize = self
+                .tables
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|t| t.rows.len())
+                .sum();
             match open_secure_file(Path::new(target), false, true) {
                 Ok(mut f) => {
                     let _ = f.write_all(buf.as_bytes());
@@ -1153,6 +3093,293 @@ impl LunaEngine {
                     };
                 }
             }
+        }
+
+        if upper.starts_with("CREATE INDEX ")
+            || upper.starts_with("CREATE VECTOR INDEX ")
+            || upper.starts_with("CREATE FTS INDEX ")
+        {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let (kind, rest) = if upper.starts_with("CREATE VECTOR INDEX ") {
+                ("VECTOR", trimmed[20..].trim())
+            } else if upper.starts_with("CREATE FTS INDEX ") {
+                ("FTS", trimmed[17..].trim())
+            } else {
+                ("SECONDARY", trimmed[13..].trim())
+            };
+            let Some(on_idx) = find_word_outside_quotes_and_parens(rest, "ON") else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected ON in CREATE INDEX".into(),
+                };
+            };
+            let idx_name = rest[..on_idx].trim().to_string();
+            let after_on = rest[on_idx + 2..].trim();
+            let Some(paren_idx) = after_on.find('(') else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected '(' in CREATE INDEX".into(),
+                };
+            };
+            let table_name = after_on[..paren_idx].trim().to_string();
+            let col_name = after_on[paren_idx + 1..]
+                .trim()
+                .trim_end_matches(')')
+                .trim()
+                .to_string();
+            if idx_name.is_empty() || table_name.is_empty() || col_name.is_empty() {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error in CREATE INDEX".into(),
+                };
+            }
+
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let Some(table) = tables.get(&table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            };
+            let col_idx_opt = if col_name.eq_ignore_ascii_case("id") {
+                None
+            } else {
+                match table
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&col_name))
+                {
+                    Some(idx) => Some(idx),
+                    None => {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!("Column '{}' not found in '{}'", col_name, table_name),
+                        };
+                    }
+                }
+            };
+
+            match kind {
+                "SECONDARY" => {
+                    let mut sec = self
+                        .secondary_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if sec.contains_key(&idx_name) {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!("Index '{}' already exists", idx_name),
+                        };
+                    }
+                    let idx = SecondaryIndex::build(idx_name.clone(), table, col_name, col_idx_opt);
+                    sec.insert(idx_name.clone(), idx);
+                }
+                "VECTOR" => {
+                    let Some(cidx) = col_idx_opt else {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: "Cannot create vector index on 'id'".into(),
+                        };
+                    };
+                    let mut vidx = self
+                        .vector_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if vidx.contains_key(&idx_name) {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!("Vector index '{}' already exists", idx_name),
+                        };
+                    }
+                    let idx = HnswIndex::build(idx_name.clone(), table, col_name, cidx);
+                    vidx.insert(idx_name.clone(), idx);
+                }
+                "FTS" => {
+                    let Some(cidx) = col_idx_opt else {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: "Cannot create FTS index on 'id'".into(),
+                        };
+                    };
+                    let mut fidx = self.fts_indexes.write().unwrap_or_else(|e| e.into_inner());
+                    if fidx.contains_key(&idx_name) {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!("FTS index '{}' already exists", idx_name),
+                        };
+                    }
+                    let idx = FtsIndex::build(idx_name.clone(), table, col_name, cidx);
+                    fidx.insert(idx_name.clone(), idx);
+                }
+                _ => unreachable!(),
+            }
+            drop(tables);
+            let _ = self.commit_write(trimmed, write_wal);
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Index '{}' created on '{}'.", idx_name, table_name),
+            };
+        }
+
+        if upper.starts_with("DROP INDEX ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let idx_name = trimmed[11..].trim().to_string();
+            let removed = self
+                .secondary_indexes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&idx_name)
+                .is_some()
+                || self
+                    .vector_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&idx_name)
+                    .is_some()
+                || self
+                    .fts_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&idx_name)
+                    .is_some();
+            if !removed {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Index '{}' not found", idx_name),
+                };
+            }
+            let _ = self.commit_write(trimmed, write_wal);
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Index '{}' dropped.", idx_name),
+            };
+        }
+
+        if upper.starts_with("ALTER TABLE ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let rest = trimmed[12..].trim();
+            let Some(add_idx) = find_word_outside_quotes_and_parens(rest, "ADD") else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected ADD COLUMN in ALTER TABLE".into(),
+                };
+            };
+            let table_name = rest[..add_idx].trim().to_string();
+            let mut after_add = rest[add_idx + 3..].trim();
+            if after_add.to_ascii_uppercase().starts_with("COLUMN ") {
+                after_add = after_add[7..].trim();
+            }
+            let col_name = after_add
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if col_name.is_empty() {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: missing column name in ALTER TABLE".into(),
+                };
+            }
+            let mut tables = self.tables.write().unwrap_or_else(|e| e.into_inner());
+            let Some(table) = tables.get_mut(&table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            };
+            if table
+                .columns
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&col_name))
+                || col_name.eq_ignore_ascii_case("id")
+            {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Column '{}' already exists in '{}'", col_name, table_name),
+                };
+            }
+            table.columns.push(col_name.clone());
+            for row in table.rows.values_mut() {
+                row.push(String::new());
+            }
+            drop(tables);
+            let _ = self.commit_write(trimmed, write_wal);
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Added column '{}' to '{}'.", col_name, table_name),
+            };
         }
 
         if upper.starts_with("CREATE TABLE ") {
@@ -1197,9 +3424,7 @@ impl LunaEngine {
                 },
             );
             drop(tables);
-            if write_wal {
-                let _ = self.append_wal(trimmed);
-            }
+            let _ = self.commit_write(trimmed, write_wal);
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -1294,7 +3519,7 @@ impl LunaEngine {
                 };
             };
 
-            let row_values = if let Some(tcols) = target_cols {
+            let mut row_values = if let Some(tcols) = target_cols {
                 if tcols.len() != values.len() {
                     return QueryResult {
                         ok: false,
@@ -1331,6 +3556,9 @@ impl LunaEngine {
             } else {
                 values
             };
+            while row_values.len() < table.columns.len() {
+                row_values.push(String::new());
+            }
 
             let id = if let Some(eid) = explicit_id {
                 table.next_id = table.next_id.max(eid + 1);
@@ -1340,11 +3568,50 @@ impl LunaEngine {
                 table.next_id += 1;
                 nid
             };
-            table.rows.insert(id, row_values);
+            table.rows.insert(id, row_values.clone());
             drop(tables);
-            if write_wal {
-                let _ = self.append_wal(trimmed);
+
+            // Update indexes
+            {
+                let mut sec = self
+                    .secondary_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for idx in sec.values_mut() {
+                    if idx.table_name == table_name {
+                        idx.insert_row(id, &row_values);
+                    }
+                }
             }
+            {
+                let mut vidx = self
+                    .vector_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for idx in vidx.values_mut() {
+                    if idx.table_name == table_name {
+                        if let Some(cell) = row_values.get(idx.col_idx) {
+                            if let Some(v) = parse_vec(cell) {
+                                idx.insert(id, v);
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                let mut fidx = self.fts_indexes.write().unwrap_or_else(|e| e.into_inner());
+                for idx in fidx.values_mut() {
+                    if idx.table_name == table_name {
+                        let text = row_values
+                            .get(idx.col_idx)
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        idx.insert_doc(id, text);
+                    }
+                }
+            }
+
+            let _ = self.commit_write(trimmed, write_wal);
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -1360,7 +3627,8 @@ impl LunaEngine {
                 || upper.contains("SUM(")
                 || upper.contains("AVG(")
                 || upper.contains("MIN(")
-                || upper.contains("MAX(");
+                || upper.contains("MAX(")
+                || find_word_outside_quotes_and_parens(trimmed, "GROUP").is_some();
             if is_olap {
                 self.olap_queries.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -1382,14 +3650,18 @@ impl LunaEngine {
             let after_from_raw = trimmed[from_idx + 6..].trim();
 
             let where_pos = find_keyword_outside_quotes(after_from_raw, " WHERE ");
+            let group_pos = find_keyword_outside_quotes(after_from_raw, " GROUP BY ");
+            let having_pos = find_keyword_outside_quotes(after_from_raw, " HAVING ");
             let order_pos = find_keyword_outside_quotes(after_from_raw, " ORDER BY ");
             let limit_pos = find_keyword_outside_quotes(after_from_raw, " LIMIT ");
             let offset_pos = find_keyword_outside_quotes(after_from_raw, " OFFSET ");
 
-            let mut clause_starts: Vec<usize> = [where_pos, order_pos, limit_pos, offset_pos]
-                .into_iter()
-                .flatten()
-                .collect();
+            let mut clause_starts: Vec<usize> = [
+                where_pos, group_pos, having_pos, order_pos, limit_pos, offset_pos,
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             clause_starts.sort_unstable();
 
             let next_clause_end = |pos: usize| -> usize {
@@ -1400,13 +3672,15 @@ impl LunaEngine {
                     .unwrap_or(after_from_raw.len())
             };
 
-            let table_end = clause_starts
+            let from_end = clause_starts
                 .first()
                 .copied()
                 .unwrap_or(after_from_raw.len());
-            let table_name = after_from_raw[..table_end].trim().to_string();
+            let from_part = after_from_raw[..from_end].trim();
 
             let where_str = where_pos.map(|p| after_from_raw[p + 7..next_clause_end(p)].trim());
+            let group_str = group_pos.map(|p| after_from_raw[p + 10..next_clause_end(p)].trim());
+            let having_str = having_pos.map(|p| after_from_raw[p + 8..next_clause_end(p)].trim());
             let order_str = order_pos.map(|p| after_from_raw[p + 10..next_clause_end(p)].trim());
             let limit_str = limit_pos.map(|p| after_from_raw[p + 7..next_clause_end(p)].trim());
             let offset_str = offset_pos.map(|p| after_from_raw[p + 8..next_clause_end(p)].trim());
@@ -1445,6 +3719,349 @@ impl LunaEngine {
                 None => None,
             };
 
+            // Check for JOIN
+            let inner_join_pos = find_keyword_outside_quotes(from_part, " INNER JOIN ");
+            let left_join_pos = find_keyword_outside_quotes(from_part, " LEFT JOIN ");
+            let plain_join_pos = if inner_join_pos.is_none() && left_join_pos.is_none() {
+                find_keyword_outside_quotes(from_part, " JOIN ")
+            } else {
+                None
+            };
+
+            if inner_join_pos.is_some() || left_join_pos.is_some() || plain_join_pos.is_some() {
+                let (is_left, join_kw_pos, join_kw_len) = if let Some(p) = left_join_pos {
+                    (true, p, 11)
+                } else if let Some(p) = inner_join_pos {
+                    (false, p, 12)
+                } else {
+                    (false, plain_join_pos.unwrap(), 6)
+                };
+
+                let t1_name = from_part[..join_kw_pos].trim().to_string();
+                let after_join = from_part[join_kw_pos + join_kw_len..].trim();
+                let Some(on_pos) = find_keyword_outside_quotes(after_join, " ON ") else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core,
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "Syntax error: expected ON in JOIN".into(),
+                    };
+                };
+                let t2_name = after_join[..on_pos].trim().to_string();
+                let on_cond = after_join[on_pos + 4..].trim();
+                let Some((eq_s, eq_e, CompareOp::Eq)) = find_comparison_op(on_cond) else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core,
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Invalid JOIN ON condition: '{}'", on_cond),
+                    };
+                };
+                let on_lhs = on_cond[..eq_s].trim();
+                let on_rhs = on_cond[eq_e..].trim();
+
+                let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+                let Some(t1) = tables.get(&t1_name) else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core,
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Table '{}' not found", t1_name),
+                    };
+                };
+                let Some(t2) = tables.get(&t2_name) else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core,
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Table '{}' not found", t2_name),
+                    };
+                };
+
+                let resolve_join_key = |expr: &str, tbl: &Table| -> Option<Option<usize>> {
+                    let (tpart, cpart) = if let Some((t, c)) = expr.split_once('.') {
+                        if !t.trim().eq_ignore_ascii_case(&tbl.name) {
+                            return None;
+                        }
+                        (true, c.trim())
+                    } else {
+                        (false, expr.trim())
+                    };
+                    let _ = tpart;
+                    if cpart.eq_ignore_ascii_case("id") {
+                        Some(None)
+                    } else {
+                        tbl.columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(cpart))
+                            .map(Some)
+                    }
+                };
+
+                let (k1_opt, k2_opt) = if let (Some(k1), Some(k2)) =
+                    (resolve_join_key(on_lhs, t1), resolve_join_key(on_rhs, t2))
+                {
+                    (k1, k2)
+                } else if let (Some(k2), Some(k1)) =
+                    (resolve_join_key(on_lhs, t2), resolve_join_key(on_rhs, t1))
+                {
+                    (k1, k2)
+                } else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core,
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Invalid JOIN ON columns: '{}'", on_cond),
+                    };
+                };
+
+                let join_resolver = JoinResolver {
+                    t1_name: &t1.name,
+                    t1_cols: &t1.columns,
+                    t2_name: &t2.name,
+                    t2_cols: &t2.columns,
+                };
+                let where_expr = match where_str {
+                    Some(cond) => match parse_where_expr(cond, &join_resolver) {
+                        Ok(wc) => Some(wc),
+                        Err(msg) => {
+                            return QueryResult {
+                                ok: false,
+                                engine_core,
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: msg,
+                            };
+                        }
+                    },
+                    None => None,
+                };
+
+                // Hash join on t2
+                let mut t2_map: HashMap<String, Vec<(u64, &Vec<String>)>> = HashMap::new();
+                for (&id2, row2) in &t2.rows {
+                    let key2 = match k2_opt {
+                        None => id2.to_string(),
+                        Some(idx) => row2.get(idx).cloned().unwrap_or_default(),
+                    };
+                    t2_map.entry(key2).or_default().push((id2, row2));
+                }
+
+                let mut combined_rows: Vec<Vec<String>> = Vec::new();
+                let t2_width = 1 + t2.columns.len();
+                for (&id1, row1) in &t1.rows {
+                    let key1 = match k1_opt {
+                        None => id1.to_string(),
+                        Some(idx) => row1.get(idx).cloned().unwrap_or_default(),
+                    };
+                    if let Some(matches) = t2_map.get(&key1) {
+                        for (id2, row2) in matches {
+                            let mut row = Vec::with_capacity(1 + t1.columns.len() + t2_width);
+                            row.push(id1.to_string());
+                            row.extend(row1.iter().cloned());
+                            row.push(id2.to_string());
+                            row.extend(row2.iter().cloned());
+                            if matches_where_expr(where_expr.as_ref(), id1, &row) {
+                                combined_rows.push(row);
+                            }
+                        }
+                    } else if is_left {
+                        let mut row = Vec::with_capacity(1 + t1.columns.len() + t2_width);
+                        row.push(id1.to_string());
+                        row.extend(row1.iter().cloned());
+                        row.extend(std::iter::repeat_n(String::new(), t2_width));
+                        if matches_where_expr(where_expr.as_ref(), id1, &row) {
+                            combined_rows.push(row);
+                        }
+                    }
+                }
+
+                if let Some(ord) = order_str {
+                    let parts: Vec<&str> = ord.split_whitespace().collect();
+                    if parts.is_empty() || parts.len() > 2 {
+                        return QueryResult {
+                            ok: false,
+                            engine_core,
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!("Invalid ORDER BY clause: '{}'", ord),
+                        };
+                    }
+                    let desc = if parts.len() == 2 {
+                        if parts[1].eq_ignore_ascii_case("DESC") {
+                            true
+                        } else if parts[1].eq_ignore_ascii_case("ASC") {
+                            false
+                        } else {
+                            return QueryResult {
+                                ok: false,
+                                engine_core,
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: format!("Invalid ORDER BY direction: '{}'", parts[1]),
+                            };
+                        }
+                    } else {
+                        false
+                    };
+                    let ord_idx = match join_resolver.resolve_col_index(parts[0]) {
+                        Ok(i) => i,
+                        Err(msg) => {
+                            return QueryResult {
+                                ok: false,
+                                engine_core,
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: msg,
+                            };
+                        }
+                    };
+                    combined_rows.sort_by(|a, b| {
+                        let va = a.get(ord_idx).map(|s| s.as_str()).unwrap_or("");
+                        let vb = b.get(ord_idx).map(|s| s.as_str()).unwrap_or("");
+                        let cmp = match (va.trim().parse::<f64>(), vb.trim().parse::<f64>()) {
+                            (Ok(na), Ok(nb)) => {
+                                na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+                            }
+                            _ => va.cmp(vb),
+                        };
+                        if desc {
+                            cmp.reverse()
+                        } else {
+                            cmp
+                        }
+                    });
+                }
+
+                let (out_cols, proj_idxs): (Vec<String>, Option<Vec<usize>>) = if select_expr == "*"
+                {
+                    let mut cols = vec![format!("{}.id", t1.name)];
+                    for c in &t1.columns {
+                        cols.push(format!("{}.{}", t1.name, c));
+                    }
+                    cols.push(format!("{}.id", t2.name));
+                    for c in &t2.columns {
+                        cols.push(format!("{}.{}", t2.name, c));
+                    }
+                    (cols, None)
+                } else {
+                    let mut cols = Vec::new();
+                    let mut idxs = Vec::new();
+                    for p in select_expr.split(',') {
+                        let pname = p.trim();
+                        match join_resolver.resolve_col_index(pname) {
+                            Ok(i) => {
+                                cols.push(pname.to_string());
+                                idxs.push(i);
+                            }
+                            Err(msg) => {
+                                return QueryResult {
+                                    ok: false,
+                                    engine_core,
+                                    elapsed_us: start.elapsed().as_micros(),
+                                    columns: vec![],
+                                    rows: vec![],
+                                    message: msg,
+                                };
+                            }
+                        }
+                    }
+                    (cols, Some(idxs))
+                };
+
+                let skip = offset_m.unwrap_or(0);
+                let iter = combined_rows.into_iter().skip(skip);
+                let project_join = |row: Vec<String>| match &proj_idxs {
+                    None => row,
+                    Some(idxs) => idxs
+                        .iter()
+                        .map(|&i| row.get(i).cloned().unwrap_or_default())
+                        .collect(),
+                };
+                let rows: Vec<Vec<String>> = match limit_n {
+                    Some(lim) => iter.take(lim).map(project_join).collect(),
+                    None => iter.map(project_join).collect(),
+                };
+                let cnt = rows.len();
+                return QueryResult {
+                    ok: true,
+                    engine_core,
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: out_cols,
+                    rows,
+                    message: format!("{} row(s) returned.", cnt),
+                };
+            }
+
+            // Check for AS OF VERSION <n>
+            let (table_name, as_of_version) = if let Some(as_of_pos) =
+                find_keyword_outside_quotes(from_part, " AS OF VERSION ")
+            {
+                let tname = from_part[..as_of_pos].trim().to_string();
+                let ver_str = from_part[as_of_pos + 15..].trim();
+                let Ok(ver) = ver_str.parse::<u64>() else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core,
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Invalid AS OF VERSION number: '{}'", ver_str),
+                    };
+                };
+                (tname, Some(ver))
+            } else {
+                (from_part.to_string(), None)
+            };
+
+            if let Some(ver) = as_of_version {
+                let mvcc = self.mvcc_state.read().unwrap_or_else(|e| e.into_inner());
+                let Some((_, snap_tables)) = mvcc.snapshots.iter().find(|(v, _)| *v == ver) else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core,
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Version {} not found", ver),
+                    };
+                };
+                let Some(table) = snap_tables.get(&table_name) else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core,
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Table '{}' not found at version {}", table_name, ver),
+                    };
+                };
+                let params = SelectParams {
+                    select_expr,
+                    where_str,
+                    group_str,
+                    having_str,
+                    order_str,
+                    limit_n,
+                    offset_m,
+                };
+                return self.execute_select_on_table(table, params, false, engine_core, start);
+            }
+
             let tables = self.tables.read().unwrap();
             let Some(table) = tables.get(&table_name) else {
                 return QueryResult {
@@ -1457,318 +4074,16 @@ impl LunaEngine {
                 };
             };
 
-            let where_clause = match where_str {
-                Some(cond) => match parse_where_clause(cond, table) {
-                    Ok(wc) => Some(wc),
-                    Err(msg) => {
-                        return QueryResult {
-                            ok: false,
-                            engine_core,
-                            elapsed_us: start.elapsed().as_micros(),
-                            columns: vec![],
-                            rows: vec![],
-                            message: msg,
-                        };
-                    }
-                },
-                None => None,
+            let params = SelectParams {
+                select_expr,
+                where_str,
+                group_str,
+                having_str,
+                order_str,
+                limit_n,
+                offset_m,
             };
-
-            let select_upper = select_expr.to_ascii_uppercase();
-            if select_upper.starts_with("COUNT(") && select_upper.ends_with(')') {
-                let count = table
-                    .rows
-                    .iter()
-                    .filter(|(id, vals)| matches_where(where_clause.as_ref(), **id, vals))
-                    .count();
-                return QueryResult {
-                    ok: true,
-                    engine_core,
-                    elapsed_us: start.elapsed().as_micros(),
-                    columns: vec!["count".into()],
-                    rows: vec![vec![count.to_string()]],
-                    message: "1 row returned.".into(),
-                };
-            }
-
-            if (select_upper.starts_with("SUM(")
-                || select_upper.starts_with("AVG(")
-                || select_upper.starts_with("MIN(")
-                || select_upper.starts_with("MAX("))
-                && select_upper.ends_with(')')
-            {
-                let func = &select_upper[..3];
-                let agg_col = select_expr[4..select_expr.len() - 1].trim();
-                let is_id = agg_col.eq_ignore_ascii_case("id");
-                let col_idx = if is_id {
-                    None
-                } else {
-                    match table
-                        .columns
-                        .iter()
-                        .position(|c| c.eq_ignore_ascii_case(agg_col))
-                    {
-                        Some(idx) => Some(idx),
-                        None => {
-                            return QueryResult {
-                                ok: false,
-                                engine_core,
-                                elapsed_us: start.elapsed().as_micros(),
-                                columns: vec![],
-                                rows: vec![],
-                                message: format!(
-                                    "Column '{}' not found in '{}'",
-                                    agg_col, table_name
-                                ),
-                            };
-                        }
-                    }
-                };
-
-                let mut sum = 0.0f64;
-                let mut count = 0usize;
-                let mut min_num: Option<f64> = None;
-                let mut max_num: Option<f64> = None;
-                let mut min_str: Option<String> = None;
-                let mut max_str: Option<String> = None;
-
-                for (id, vals) in &table.rows {
-                    if !matches_where(where_clause.as_ref(), *id, vals) {
-                        continue;
-                    }
-                    let cell_str = if is_id {
-                        id.to_string()
-                    } else {
-                        vals.get(col_idx.unwrap()).cloned().unwrap_or_default()
-                    };
-                    if let Ok(num) = cell_str.trim().parse::<f64>() {
-                        sum += num;
-                        count += 1;
-                        min_num = Some(min_num.map_or(num, |m| m.min(num)));
-                        max_num = Some(max_num.map_or(num, |m| m.max(num)));
-                    } else if !cell_str.is_empty() {
-                        min_str = Some(min_str.map_or_else(
-                            || cell_str.clone(),
-                            |m| if cell_str < m { cell_str.clone() } else { m },
-                        ));
-                        max_str = Some(max_str.map_or_else(
-                            || cell_str.clone(),
-                            |m| if cell_str > m { cell_str.clone() } else { m },
-                        ));
-                    }
-                }
-
-                let (out_col, out_val) = match func {
-                    "SUM" => ("sum".to_string(), sum.to_string()),
-                    "AVG" => (
-                        "avg".to_string(),
-                        if count == 0 {
-                            "0".to_string()
-                        } else {
-                            (sum / count as f64).to_string()
-                        },
-                    ),
-                    "MIN" => (
-                        "min".to_string(),
-                        min_num
-                            .map(|n| n.to_string())
-                            .or(min_str)
-                            .unwrap_or_default(),
-                    ),
-                    "MAX" => (
-                        "max".to_string(),
-                        max_num
-                            .map(|n| n.to_string())
-                            .or(max_str)
-                            .unwrap_or_default(),
-                    ),
-                    _ => unreachable!(),
-                };
-
-                return QueryResult {
-                    ok: true,
-                    engine_core,
-                    elapsed_us: start.elapsed().as_micros(),
-                    columns: vec![out_col],
-                    rows: vec![vec![out_val]],
-                    message: "1 row returned.".into(),
-                };
-            }
-
-            // Parse projection
-            let proj_indices: Option<Vec<Option<usize>>> = if select_expr == "*" {
-                None
-            } else {
-                let mut indices = Vec::new();
-                for p in select_expr.split(',') {
-                    let pname = p.trim();
-                    if pname.eq_ignore_ascii_case("id") {
-                        indices.push(None);
-                    } else if let Some(idx) = table
-                        .columns
-                        .iter()
-                        .position(|c| c.eq_ignore_ascii_case(pname))
-                    {
-                        indices.push(Some(idx));
-                    } else {
-                        return QueryResult {
-                            ok: false,
-                            engine_core,
-                            elapsed_us: start.elapsed().as_micros(),
-                            columns: vec![],
-                            rows: vec![],
-                            message: format!("Column '{}' not found in '{}'", pname, table_name),
-                        };
-                    }
-                }
-                Some(indices)
-            };
-
-            // Parse ORDER BY
-            let order_spec: Option<(Option<usize>, bool)> = if let Some(ord) = order_str {
-                let parts: Vec<&str> = ord.split_whitespace().collect();
-                if parts.is_empty() || parts.len() > 2 {
-                    return QueryResult {
-                        ok: false,
-                        engine_core,
-                        elapsed_us: start.elapsed().as_micros(),
-                        columns: vec![],
-                        rows: vec![],
-                        message: format!("Invalid ORDER BY clause: '{}'", ord),
-                    };
-                }
-                let desc = if parts.len() == 2 {
-                    if parts[1].eq_ignore_ascii_case("DESC") {
-                        true
-                    } else if parts[1].eq_ignore_ascii_case("ASC") {
-                        false
-                    } else {
-                        return QueryResult {
-                            ok: false,
-                            engine_core,
-                            elapsed_us: start.elapsed().as_micros(),
-                            columns: vec![],
-                            rows: vec![],
-                            message: format!("Invalid ORDER BY direction: '{}'", parts[1]),
-                        };
-                    }
-                } else {
-                    false
-                };
-                if parts[0].eq_ignore_ascii_case("id") {
-                    Some((None, desc))
-                } else if let Some(idx) = table
-                    .columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(parts[0]))
-                {
-                    Some((Some(idx), desc))
-                } else {
-                    return QueryResult {
-                        ok: false,
-                        engine_core,
-                        elapsed_us: start.elapsed().as_micros(),
-                        columns: vec![],
-                        rows: vec![],
-                        message: format!("Column '{}' not found in '{}'", parts[0], table_name),
-                    };
-                }
-            } else {
-                None
-            };
-
-            let cols = match &proj_indices {
-                None => {
-                    let mut c = vec!["id".to_string()];
-                    c.extend(table.columns.clone());
-                    c
-                }
-                Some(indices) => indices
-                    .iter()
-                    .map(|opt| match opt {
-                        None => "id".to_string(),
-                        Some(idx) => table.columns[*idx].clone(),
-                    })
-                    .collect(),
-            };
-
-            let mut matched_rows: Vec<(u64, &Vec<String>)> = table
-                .rows
-                .iter()
-                .filter(|(id, vals)| matches_where(where_clause.as_ref(), **id, vals))
-                .map(|(id, vals)| (*id, vals))
-                .collect();
-
-            if let Some((ord_col, desc)) = order_spec {
-                matched_rows.sort_by(|a, b| {
-                    let cmp = match ord_col {
-                        None => a.0.cmp(&b.0),
-                        Some(idx) => {
-                            let va = a.1.get(idx).map(|s| s.as_str()).unwrap_or("");
-                            let vb = b.1.get(idx).map(|s| s.as_str()).unwrap_or("");
-                            match (va.trim().parse::<f64>(), vb.trim().parse::<f64>()) {
-                                (Ok(na), Ok(nb)) => {
-                                    na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
-                                }
-                                _ => va.cmp(vb),
-                            }
-                        }
-                    };
-                    if desc {
-                        cmp.reverse()
-                    } else {
-                        cmp
-                    }
-                });
-            }
-
-            let skip = offset_m.unwrap_or(0);
-            let iter = matched_rows.into_iter().skip(skip);
-            let rows: Vec<Vec<String>> = match limit_n {
-                Some(lim) => iter
-                    .take(lim)
-                    .map(|(id, vals)| match &proj_indices {
-                        None => {
-                            let mut r = vec![id.to_string()];
-                            r.extend(vals.clone());
-                            r
-                        }
-                        Some(indices) => indices
-                            .iter()
-                            .map(|opt| match opt {
-                                None => id.to_string(),
-                                Some(idx) => vals.get(*idx).cloned().unwrap_or_default(),
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-                None => iter
-                    .map(|(id, vals)| match &proj_indices {
-                        None => {
-                            let mut r = vec![id.to_string()];
-                            r.extend(vals.clone());
-                            r
-                        }
-                        Some(indices) => indices
-                            .iter()
-                            .map(|opt| match opt {
-                                None => id.to_string(),
-                                Some(idx) => vals.get(*idx).cloned().unwrap_or_default(),
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            };
-
-            let count = rows.len();
-            return QueryResult {
-                ok: true,
-                engine_core,
-                elapsed_us: start.elapsed().as_micros(),
-                columns: cols,
-                rows,
-                message: format!("{} row(s) returned.", count),
-            };
+            return self.execute_select_on_table(table, params, true, engine_core, start);
         }
 
         if upper == "SHOW TABLES" {
@@ -1811,8 +4126,9 @@ impl LunaEngine {
                     message: format!("Table '{}' not found", table_name),
                 };
             };
-            let where_clause = match where_str {
-                Some(cond) => match parse_where_clause(cond, table) {
+            let resolver = SingleTableResolver { table };
+            let where_expr = match where_str {
+                Some(cond) => match parse_where_expr(cond, &resolver) {
                     Ok(wc) => Some(wc),
                     Err(msg) => {
                         return QueryResult {
@@ -1827,31 +4143,60 @@ impl LunaEngine {
                 },
                 None => None,
             };
-            let removed = match where_clause {
-                None => {
-                    let cnt = table.rows.len();
-                    table.rows.clear();
-                    cnt
-                }
-                Some(WhereClause::Id(id)) => {
-                    if table.rows.remove(&id).is_some() {
-                        1
-                    } else {
-                        0
+
+            let to_remove: Vec<(u64, Vec<String>)> = table
+                .rows
+                .iter()
+                .filter(|(id, vals)| matches_where_expr(where_expr.as_ref(), **id, vals))
+                .map(|(id, vals)| (*id, vals.clone()))
+                .collect();
+            let removed = to_remove.len();
+            for (id, _) in &to_remove {
+                table.rows.remove(id);
+            }
+            drop(tables);
+
+            if !to_remove.is_empty() {
+                {
+                    let mut sec = self
+                        .secondary_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for idx in sec.values_mut() {
+                        if idx.table_name == table_name {
+                            for (id, row) in &to_remove {
+                                idx.remove_row(*id, row);
+                            }
+                        }
                     }
                 }
-                Some(ref wc) => {
-                    let before = table.rows.len();
-                    table
-                        .rows
-                        .retain(|id, vals| !matches_where(Some(wc), *id, vals));
-                    before - table.rows.len()
+                {
+                    let mut vidx = self
+                        .vector_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for idx in vidx.values_mut() {
+                        if idx.table_name == table_name {
+                            for (id, _) in &to_remove {
+                                idx.remove(*id);
+                            }
+                        }
+                    }
                 }
-            };
-            drop(tables);
-            if write_wal {
-                let _ = self.append_wal(trimmed);
+                {
+                    let mut fidx = self.fts_indexes.write().unwrap_or_else(|e| e.into_inner());
+                    for idx in fidx.values_mut() {
+                        if idx.table_name == table_name {
+                            for (id, row) in &to_remove {
+                                let text = row.get(idx.col_idx).map(|s| s.as_str()).unwrap_or("");
+                                idx.remove_doc(*id, text);
+                            }
+                        }
+                    }
+                }
             }
+
+            let _ = self.commit_write(trimmed, write_wal);
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -1877,9 +4222,20 @@ impl LunaEngine {
                 };
             }
             drop(tables);
-            if write_wal {
-                let _ = self.append_wal(trimmed);
-            }
+            self.secondary_indexes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, idx| idx.table_name != table_name);
+            self.vector_indexes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, idx| idx.table_name != table_name);
+            self.fts_indexes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, idx| idx.table_name != table_name);
+
+            let _ = self.commit_write(trimmed, write_wal);
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -1943,8 +4299,9 @@ impl LunaEngine {
                     message: format!("Column '{}' not found in '{}'", col_name, table_name),
                 };
             };
-            let where_clause = match where_str {
-                Some(cond) => match parse_where_clause(cond, table) {
+            let resolver = SingleTableResolver { table };
+            let where_expr = match where_str {
+                Some(cond) => match parse_where_expr(cond, &resolver) {
                     Ok(wc) => Some(wc),
                     Err(msg) => {
                         return QueryResult {
@@ -1959,26 +4316,69 @@ impl LunaEngine {
                 },
                 None => None,
             };
-            let mut updated = 0usize;
-            if let Some(WhereClause::Id(target_id)) = where_clause {
-                if let Some(row) = table.rows.get_mut(&target_id) {
-                    if col_idx < row.len() {
-                        row[col_idx] = new_val;
-                        updated = 1;
-                    }
-                }
-            } else {
-                for (id, row) in table.rows.iter_mut() {
-                    if matches_where(where_clause.as_ref(), *id, row) && col_idx < row.len() {
-                        row[col_idx] = new_val.clone();
-                        updated += 1;
-                    }
+
+            let mut updated_rows: Vec<(u64, Vec<String>, Vec<String>)> = Vec::new();
+            for (id, row) in table.rows.iter_mut() {
+                if matches_where_expr(where_expr.as_ref(), *id, row) && col_idx < row.len() {
+                    let old_row = row.clone();
+                    row[col_idx] = new_val.clone();
+                    updated_rows.push((*id, old_row, row.clone()));
                 }
             }
+            let updated = updated_rows.len();
             drop(tables);
-            if write_wal {
-                let _ = self.append_wal(trimmed);
+
+            if !updated_rows.is_empty() {
+                {
+                    let mut sec = self
+                        .secondary_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for idx in sec.values_mut() {
+                        if idx.table_name == table_name && idx.col_idx == Some(col_idx) {
+                            for (id, old_row, new_row) in &updated_rows {
+                                idx.remove_row(*id, old_row);
+                                idx.insert_row(*id, new_row);
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut vidx = self
+                        .vector_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for idx in vidx.values_mut() {
+                        if idx.table_name == table_name && idx.col_idx == col_idx {
+                            for (id, _, new_row) in &updated_rows {
+                                idx.remove(*id);
+                                if let Some(cell) = new_row.get(col_idx) {
+                                    if let Some(v) = parse_vec(cell) {
+                                        idx.insert(*id, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut fidx = self.fts_indexes.write().unwrap_or_else(|e| e.into_inner());
+                    for idx in fidx.values_mut() {
+                        if idx.table_name == table_name && idx.col_idx == col_idx {
+                            for (id, old_row, new_row) in &updated_rows {
+                                let old_text =
+                                    old_row.get(col_idx).map(|s| s.as_str()).unwrap_or("");
+                                let new_text =
+                                    new_row.get(col_idx).map(|s| s.as_str()).unwrap_or("");
+                                idx.remove_doc(*id, old_text);
+                                idx.insert_doc(*id, new_text);
+                            }
+                        }
+                    }
+                }
             }
+
+            let _ = self.commit_write(trimmed, write_wal);
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",

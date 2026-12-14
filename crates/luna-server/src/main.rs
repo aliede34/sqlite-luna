@@ -3,11 +3,174 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 static WAF_BLOCKED: AtomicU64 = AtomicU64::new(0);
+static REPLICATION_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+struct ThreadPool {
+    workers: Vec<thread::JoinHandle<()>>,
+    sender: Option<mpsc::Sender<Job>>,
+}
+
+impl ThreadPool {
+    fn new(size: usize) -> Self {
+        let size = size.max(1);
+        let (sender, receiver) = mpsc::channel::<Job>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let mut workers = Vec::with_capacity(size);
+
+        for _ in 0..size {
+            let rx = Arc::clone(&receiver);
+            let handle = thread::spawn(move || loop {
+                let job = {
+                    let lock = match rx.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    lock.recv()
+                };
+                match job {
+                    Ok(job) => job(),
+                    Err(_) => break,
+                }
+            });
+            workers.push(handle);
+        }
+
+        Self {
+            workers,
+            sender: Some(sender),
+        }
+    }
+
+    fn execute<F>(&self, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(Box::new(f));
+        }
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn parse_replica_peers(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .filter_map(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let without_scheme = trimmed
+                .strip_prefix("http://")
+                .or_else(|| trimmed.strip_prefix("https://"))
+                .unwrap_or(trimmed);
+            let host_port = without_scheme.split('/').next().unwrap_or("").trim();
+            if host_port.is_empty() {
+                None
+            } else {
+                Some(host_port.to_string())
+            }
+        })
+        .collect()
+}
+
+fn is_mutating_sql(sql: &str) -> bool {
+    sql.split(';').any(|stmt| {
+        let upper = stmt.trim_start().to_ascii_uppercase();
+        upper.starts_with("INSERT")
+            || upper.starts_with("UPDATE")
+            || upper.starts_with("DELETE")
+            || upper.starts_with("CREATE")
+            || upper.starts_with("DROP")
+            || upper.starts_with("ALTER")
+            || upper.starts_with("TRUNCATE")
+            || upper.starts_with("REPLACE")
+            || upper.starts_with("RESTORE")
+    })
+}
+
+fn replicate_to_peers(peers: &[String], sql: &str) {
+    if peers.is_empty() || !is_mutating_sql(sql) {
+        return;
+    }
+    let peers = peers.to_vec();
+    let sql = sql.to_string();
+    let api_key = std::env::var("LUNA_API_KEY").ok().filter(|k| !k.is_empty());
+
+    thread::spawn(move || {
+        for peer in &peers {
+            let ok = (|| -> std::io::Result<bool> {
+                let mut stream = TcpStream::connect(peer)?;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+                let auth_hdr = match &api_key {
+                    Some(k) => format!("X-API-Key: {}\r\n", k),
+                    None => String::new(),
+                };
+                let req = format!(
+                    "POST /api/replicate HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    peer,
+                    auth_hdr,
+                    sql.len(),
+                    sql
+                );
+                stream.write_all(req.as_bytes())?;
+                stream.flush()?;
+                let mut reader = BufReader::new(stream);
+                let mut status_line = String::new();
+                reader.read_line(&mut status_line)?;
+                Ok(status_line.contains(" 200 "))
+            })();
+            if !matches!(ok, Ok(true)) {
+                REPLICATION_ERRORS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+fn format_metrics(engine: &LunaEngine) -> String {
+    let s = engine.stats();
+    let waf = WAF_BLOCKED.load(Ordering::Relaxed);
+    let rep_err = REPLICATION_ERRORS.load(Ordering::Relaxed);
+    format!(
+        "# HELP luna_oltp_queries_total Total OLTP queries executed\n\
+         # TYPE luna_oltp_queries_total counter\n\
+         luna_oltp_queries_total {}\n\
+         # HELP luna_olap_queries_total Total OLAP queries executed\n\
+         # TYPE luna_olap_queries_total counter\n\
+         luna_olap_queries_total {}\n\
+         # HELP luna_wal_writes_total Total WAL writes\n\
+         # TYPE luna_wal_writes_total counter\n\
+         luna_wal_writes_total {}\n\
+         # HELP luna_waf_blocked_total Total requests blocked by WAF\n\
+         # TYPE luna_waf_blocked_total counter\n\
+         luna_waf_blocked_total {}\n\
+         # HELP luna_tables_count Current number of tables\n\
+         # TYPE luna_tables_count gauge\n\
+         luna_tables_count {}\n\
+         # HELP luna_rows_total Current total number of rows\n\
+         # TYPE luna_rows_total gauge\n\
+         luna_rows_total {}\n\
+         # HELP luna_replication_errors_total Total replication errors\n\
+         # TYPE luna_replication_errors_total counter\n\
+         luna_replication_errors_total {}\n",
+        s.oltp_queries, s.olap_queries, s.wal_writes, waf, s.table_count, s.total_rows, rep_err
+    )
+}
 
 fn waf_check(
     ip: &str,
@@ -254,6 +417,7 @@ fn handle_http(
     mut stream: TcpStream,
     engine: Arc<LunaEngine>,
     rate_map: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    replica_peers: Arc<Vec<String>>,
 ) {
     const MAX_BODY_SIZE: usize = 1_048_576;
     const MAX_HEADER_SIZE: usize = 65_536;
@@ -415,6 +579,12 @@ fn handle_http(
 
     let (status, ctype, body) = if method == "GET" && path == "/" {
         ("200 OK", "text/html; charset=utf-8", WEB_HTML.to_string())
+    } else if method == "GET" && path == "/metrics" {
+        (
+            "200 OK",
+            "text/plain; version=0.0.4; charset=utf-8",
+            format_metrics(&engine),
+        )
     } else if method == "GET" && path == "/api/health" {
         (
             "200 OK",
@@ -481,6 +651,9 @@ fn handle_http(
         )
     } else if method == "POST" && path == "/api/query" {
         let res = engine.execute_batch(&body_part);
+        if res.ok {
+            replicate_to_peers(&replica_peers, &body_part);
+        }
         ("200 OK", "application/json", result_to_json(&res))
     } else {
         ("404 Not Found", "text/plain", "Not Found".to_string())
@@ -497,7 +670,7 @@ fn handle_http(
     let _ = stream.write_all(resp.as_bytes());
 }
 
-fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>) {
+fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: Arc<Vec<String>>) {
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
@@ -526,6 +699,9 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>) {
                 let _ = writer.flush();
             } else {
                 let res = engine.execute_batch(sql);
+                if res.ok {
+                    replicate_to_peers(&replica_peers, sql);
+                }
                 let json = result_to_json(&res);
                 let _ = writeln!(writer, "{}", json);
                 let _ = writer.flush();
@@ -540,6 +716,25 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "luna.db".to_string());
     let engine = Arc::new(LunaEngine::open(&db_path).expect("Failed to open database"));
+
+    let workers = std::env::var("LUNA_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(32);
+    let pool = Arc::new(ThreadPool::new(workers));
+
+    let replica_peers = Arc::new(
+        std::env::var("LUNA_REPLICA_PEERS")
+            .map(|v| parse_replica_peers(&v))
+            .unwrap_or_default(),
+    );
+    if !replica_peers.is_empty() {
+        println!(
+            "[sqlite-luna-server] Active Replication Peers: {:?}",
+            *replica_peers
+        );
+    }
 
     if let Ok(secs_str) = std::env::var("LUNA_AUTO_BACKUP_SECS") {
         if let Ok(secs) = secs_str.parse::<u64>() {
@@ -559,14 +754,20 @@ fn main() {
     }
 
     let web_engine = Arc::clone(&engine);
+    let web_pool = Arc::clone(&pool);
+    let web_peers = Arc::clone(&replica_peers);
     let rate_map = Arc::new(Mutex::new(HashMap::<String, (u32, Instant)>::new()));
     thread::spawn(move || {
         let listener = TcpListener::bind("0.0.0.0:7432").expect("Failed to bind Web UI on 7432");
-        println!("[sqlite-luna-server] Web Paneli + WAF: http://127.0.0.1:7432");
+        println!(
+            "[sqlite-luna-server] Web Paneli + WAF: http://127.0.0.1:7432 (workers: {})",
+            workers
+        );
         for stream in listener.incoming().flatten() {
             let eng = Arc::clone(&web_engine);
             let rm = Arc::clone(&rate_map);
-            thread::spawn(move || handle_http(stream, eng, rm));
+            let peers = Arc::clone(&web_peers);
+            web_pool.execute(move || handle_http(stream, eng, rm, peers));
         }
     });
 
@@ -577,7 +778,8 @@ fn main() {
     );
     for stream in tcp_listener.incoming().flatten() {
         let eng = Arc::clone(&engine);
-        thread::spawn(move || handle_tcp_client(stream, eng));
+        let peers = Arc::clone(&replica_peers);
+        pool.execute(move || handle_tcp_client(stream, eng, peers));
     }
 }
 
@@ -636,5 +838,59 @@ mod tests {
         }
         let blocked = waf_check("10.0.0.1", "/api/health", "", &rm);
         assert_eq!(blocked.map(|x| x.0), Some("429 Too Many Requests"));
+    }
+
+    #[test]
+    fn test_thread_pool_execution() {
+        use std::sync::atomic::AtomicUsize;
+        let counter = Arc::new(AtomicUsize::new(0));
+        {
+            let pool = ThreadPool::new(4);
+            for _ in 0..20 {
+                let c = Arc::clone(&counter);
+                pool.execute(move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 20);
+    }
+
+    #[test]
+    fn test_parse_replica_peers() {
+        assert!(parse_replica_peers("").is_empty());
+        assert!(parse_replica_peers(" , , ").is_empty());
+        assert_eq!(
+            parse_replica_peers("http://10.0.0.2:7432, https://10.0.0.3:7432/ , 10.0.0.4:7432"),
+            vec!["10.0.0.2:7432", "10.0.0.3:7432", "10.0.0.4:7432"]
+        );
+    }
+
+    #[test]
+    fn test_metrics_output() {
+        let dir = std::env::temp_dir().join(format!(
+            "luna_metrics_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.db");
+        let engine = LunaEngine::open(db_path.to_str().unwrap()).unwrap();
+        let _ = engine.execute("CREATE TABLE t (x);");
+        let _ = engine.execute("INSERT INTO t VALUES ('a');");
+        let _ = engine.execute("SELECT COUNT(*) FROM t;");
+
+        let out = format_metrics(&engine);
+        assert!(out.contains("luna_oltp_queries_total "));
+        assert!(out.contains("luna_olap_queries_total "));
+        assert!(out.contains("luna_wal_writes_total "));
+        assert!(out.contains("luna_waf_blocked_total "));
+        assert!(out.contains("luna_tables_count 1"));
+        assert!(out.contains("luna_rows_total 1"));
+        assert!(out.contains("luna_replication_errors_total "));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
