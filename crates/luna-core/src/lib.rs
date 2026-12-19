@@ -509,6 +509,44 @@ fn parse_where_expr_with_subquery(
         ));
     }
 
+    if let Some(bt_idx) = find_word_outside_quotes_and_parens(cond, "BETWEEN") {
+        let lhs_part = cond[..bt_idx].trim();
+        let after_bt = cond[bt_idx + 7..].trim();
+        if find_word_outside_quotes_and_parens(lhs_part, "AND").is_none() {
+            if let Some(and_idx) = find_word_outside_quotes_and_parens(after_bt, "AND") {
+                let low_raw = after_bt[..and_idx].trim();
+                let rest = after_bt[and_idx + 3..].trim();
+                if let Some(next_and) = find_word_outside_quotes_and_parens(rest, "AND") {
+                    let high_raw = rest[..next_and].trim();
+                    let trailing = rest[next_and + 3..].trim();
+                    let target = resolver.resolve_target(lhs_part)?;
+                    let low = unquote_sql_val(low_raw);
+                    let high = unquote_sql_val(high_raw);
+                    let low_id = if matches!(target, WhereTarget::Id) { low.parse::<u64>().ok() } else { None };
+                    let high_id = if matches!(target, WhereTarget::Id) { high.parse::<u64>().ok() } else { None };
+                    let bt_expr = WhereExpr::And(
+                        Box::new(WhereExpr::Compare { target: target.clone(), op: CompareOp::Ge, val: low, id_val: low_id }),
+                        Box::new(WhereExpr::Compare { target, op: CompareOp::Le, val: high, id_val: high_id }),
+                    );
+                    return Ok(WhereExpr::And(
+                        Box::new(bt_expr),
+                        Box::new(parse_where_expr_with_subquery(trailing, resolver, subquery_eval)?),
+                    ));
+                } else if !lhs_part.is_empty() && !low_raw.is_empty() && !rest.is_empty() {
+                    let target = resolver.resolve_target(lhs_part)?;
+                    let low = unquote_sql_val(low_raw);
+                    let high = unquote_sql_val(rest);
+                    let low_id = if matches!(target, WhereTarget::Id) { low.parse::<u64>().ok() } else { None };
+                    let high_id = if matches!(target, WhereTarget::Id) { high.parse::<u64>().ok() } else { None };
+                    return Ok(WhereExpr::And(
+                        Box::new(WhereExpr::Compare { target: target.clone(), op: CompareOp::Ge, val: low, id_val: low_id }),
+                        Box::new(WhereExpr::Compare { target, op: CompareOp::Le, val: high, id_val: high_id }),
+                    ));
+                }
+            }
+        }
+    }
+
     if let Some(and_idx) = find_word_outside_quotes_and_parens(cond, "AND") {
         let lhs = cond[..and_idx].trim();
         let rhs = cond[and_idx + 3..].trim();
@@ -527,6 +565,26 @@ fn parse_where_expr_with_subquery(
                 subquery_eval,
             )?),
         ));
+    }
+
+    if let Some(is_idx) = find_word_outside_quotes_and_parens(cond, "IS") {
+        let lhs = cond[..is_idx].trim();
+        let rhs = cond[is_idx + 2..].trim().to_ascii_uppercase();
+        if !lhs.is_empty() {
+            if rhs == "NULL" {
+                let target = resolver.resolve_target(lhs)?;
+                return Ok(WhereExpr::Or(
+                    Box::new(WhereExpr::Compare { target: target.clone(), op: CompareOp::Eq, val: String::new(), id_val: None }),
+                    Box::new(WhereExpr::Compare { target, op: CompareOp::Eq, val: "NULL".into(), id_val: None }),
+                ));
+            } else if rhs == "NOT NULL" {
+                let target = resolver.resolve_target(lhs)?;
+                return Ok(WhereExpr::And(
+                    Box::new(WhereExpr::Compare { target: target.clone(), op: CompareOp::Ne, val: String::new(), id_val: None }),
+                    Box::new(WhereExpr::Compare { target, op: CompareOp::Ne, val: "NULL".into(), id_val: None }),
+                ));
+            }
+        }
     }
 
     if let Some(in_idx) = find_word_outside_quotes_and_parens(cond, "IN") {
@@ -3707,13 +3765,68 @@ impl LunaEngine {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             let _guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
             let buf = self.build_wal_dump();
-            let row_count: usize = self
-                .tables
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .map(|t| t.rows.len())
-                .sum();
+            let (row_count, pages_written) = {
+                let tables_guard = self.tables.read().unwrap_or_else(|e| e.into_inner());
+                let count: usize = tables_guard.values().map(|t| t.rows.len()).sum();
+
+                let pages_path = PathBuf::from(format!("{}.pages", self.wal_path.display()));
+                let pages_tmp = PathBuf::from(format!("{}.pages.tmp", self.wal_path.display()));
+                let mut written_pages = 0usize;
+                if let Ok(p) = pager::Pager::open(&pages_tmp) {
+                    let mut pool = pager::BufferPool::new(p, 64);
+                    let max_tuple = pager::PAGE_SIZE - pager::PAGE_HEADER_SIZE - 4;
+                    let mut current_page = pager::Page::new(0, pager::PAGE_TYPE_DATA);
+                    let mut has_current = false;
+                    for (tname, table) in tables_guard.iter() {
+                        for (rid, row) in table.rows.iter() {
+                            let rec = format!("{}|{}|{}", tname, rid, row.join("\x1f"));
+                            let bytes = rec.as_bytes();
+                            if bytes.len() > max_tuple {
+                                continue;
+                            }
+                            if !has_current {
+                                if let Ok(pid) = pool.allocate_page() {
+                                    current_page = pager::Page::new(pid, pager::PAGE_TYPE_DATA);
+                                    has_current = true;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if current_page.insert_tuple(bytes).is_err() {
+                                let pid = current_page.page_id();
+                                if let Ok(page_ref) = pool.fetch_page(pid) {
+                                    *page_ref = current_page.clone();
+                                }
+                                pool.mark_dirty(pid);
+                                written_pages += 1;
+                                if let Ok(new_pid) = pool.allocate_page() {
+                                    current_page = pager::Page::new(new_pid, pager::PAGE_TYPE_DATA);
+                                    let _ = current_page.insert_tuple(bytes);
+                                } else {
+                                    has_current = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if has_current {
+                        let pid = current_page.page_id();
+                        if let Ok(page_ref) = pool.fetch_page(pid) {
+                            *page_ref = current_page;
+                        }
+                        pool.mark_dirty(pid);
+                        written_pages += 1;
+                    }
+                    if pool.flush_all().is_ok() {
+                        drop(pool);
+                        let _ = std::fs::rename(&pages_tmp, &pages_path);
+                        set_secure_permissions(&pages_path);
+                    } else {
+                        let _ = std::fs::remove_file(&pages_tmp);
+                    }
+                }
+                (count, written_pages)
+            };
             let tmp_path = PathBuf::from(format!("{}.tmp", self.wal_path.display()));
             if let Ok(mut f) = open_secure_file(&tmp_path, false, true) {
                 let _ = f.write_all(buf.as_bytes());
@@ -3729,10 +3842,43 @@ impl LunaEngine {
                 columns: vec![],
                 rows: vec![],
                 message: format!(
-                    "Compacted WAL ({} live rows, {} bytes).",
+                    "Compacted WAL ({} live rows, {} bytes, {} x 4KB pages checkpointed).",
                     row_count,
-                    buf.len()
+                    buf.len(),
+                    pages_written
                 ),
+            };
+        }
+
+        if upper == "SHOW PAGER STATS" {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let pages_path = PathBuf::from(format!("{}.pages", self.wal_path.display()));
+            let (exists, size_bytes, page_count) = match std::fs::metadata(&pages_path) {
+                Ok(m) => {
+                    let len = m.len();
+                    (true, len, len / pager::PAGE_SIZE as u64)
+                }
+                Err(_) => (false, 0u64, 0u64),
+            };
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![
+                    "pages_file".into(),
+                    "exists".into(),
+                    "page_size_bytes".into(),
+                    "total_pages".into(),
+                    "file_size_bytes".into(),
+                ],
+                rows: vec![vec![
+                    pages_path.display().to_string(),
+                    exists.to_string(),
+                    pager::PAGE_SIZE.to_string(),
+                    page_count.to_string(),
+                    size_bytes.to_string(),
+                ]],
+                message: format!("Pager snapshot: {} x 4KB pages ({} bytes).", page_count, size_bytes),
             };
         }
 
@@ -4093,6 +4239,156 @@ impl LunaEngine {
         if upper.starts_with("ALTER TABLE ") {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             let rest = trimmed[12..].trim();
+
+            if let Some(drop_idx) = find_word_outside_quotes_and_parens(rest, "DROP") {
+                let table_name = rest[..drop_idx].trim().to_string();
+                let mut after_drop = rest[drop_idx + 4..].trim();
+                if after_drop.to_ascii_uppercase().starts_with("COLUMN ") {
+                    after_drop = after_drop[7..].trim();
+                }
+                let col_name = after_drop.split_whitespace().next().unwrap_or("").to_string();
+                if col_name.is_empty() {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "Syntax error: missing column name in ALTER TABLE DROP COLUMN".into(),
+                    };
+                }
+                let mut tables = self.tables.write().unwrap_or_else(|e| e.into_inner());
+                let Some(table_arc) = tables.get_mut(&table_name) else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Table '{}' not found", table_name),
+                    };
+                };
+                let Some(col_idx) = table_arc
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&col_name))
+                else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Column '{}' not found in '{}'", col_name, table_name),
+                    };
+                };
+                let table = Arc::make_mut(table_arc);
+                table.columns.remove(col_idx);
+                if col_idx < table.constraints.len() {
+                    table.constraints.remove(col_idx);
+                }
+                for row in table.rows.values_mut() {
+                    if col_idx < row.len() {
+                        row.remove(col_idx);
+                    }
+                }
+                drop(tables);
+                let _ = self.commit_write(trimmed, write_wal);
+                return QueryResult {
+                    ok: true,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Column '{}' dropped from '{}'.", col_name, table_name),
+                };
+            }
+
+            if let Some(ren_idx) = find_word_outside_quotes_and_parens(rest, "RENAME") {
+                let table_name = rest[..ren_idx].trim().to_string();
+                let mut after_ren = rest[ren_idx + 6..].trim();
+                if after_ren.to_ascii_uppercase().starts_with("COLUMN ") {
+                    after_ren = after_ren[7..].trim();
+                }
+                let Some(to_idx) = find_word_outside_quotes_and_parens(after_ren, "TO") else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "Syntax error: expected TO in ALTER TABLE RENAME COLUMN".into(),
+                    };
+                };
+                let old_col = after_ren[..to_idx].trim().to_string();
+                let new_col = after_ren[to_idx + 2..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if old_col.is_empty() || new_col.is_empty() {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "Syntax error: missing column name in ALTER TABLE RENAME COLUMN".into(),
+                    };
+                }
+                let mut tables = self.tables.write().unwrap_or_else(|e| e.into_inner());
+                let Some(table_arc) = tables.get_mut(&table_name) else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Table '{}' not found", table_name),
+                    };
+                };
+                let Some(col_idx) = table_arc
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&old_col))
+                else {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Column '{}' not found in '{}'", old_col, table_name),
+                    };
+                };
+                if table_arc
+                    .columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&new_col))
+                {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Column '{}' already exists in '{}'", new_col, table_name),
+                    };
+                }
+                let table = Arc::make_mut(table_arc);
+                table.columns[col_idx] = new_col.clone();
+                drop(tables);
+                let _ = self.commit_write(trimmed, write_wal);
+                return QueryResult {
+                    ok: true,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Column '{}' renamed to '{}' in '{}'.", old_col, new_col, table_name),
+                };
+            }
+
             let Some(add_idx) = find_word_outside_quotes_and_parens(rest, "ADD") else {
                 return QueryResult {
                     ok: false,
@@ -4100,7 +4396,7 @@ impl LunaEngine {
                     elapsed_us: start.elapsed().as_micros(),
                     columns: vec![],
                     rows: vec![],
-                    message: "Syntax error: expected ADD COLUMN in ALTER TABLE".into(),
+                    message: "Syntax error: expected ADD/DROP/RENAME COLUMN in ALTER TABLE".into(),
                 };
             };
             let table_name = rest[..add_idx].trim().to_string();

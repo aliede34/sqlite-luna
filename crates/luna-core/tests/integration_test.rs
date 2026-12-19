@@ -900,3 +900,71 @@ fn test_group_commit_mode() {
     let eng2 = LunaEngine::open(&tmp.db).expect("reopen failed");
     assert_eq!(eng2.execute("SELECT COUNT(*) FROM gc").rows[0][0], "10");
 }
+
+#[test]
+fn test_checkpoint_pager_snapshot_and_stats() {
+    let tmp = TempDb::new("luna_test_checkpoint_pager");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE items (name, qty)").ok);
+    for i in 0..25 {
+        assert!(eng
+            .execute(&format!("INSERT INTO items VALUES ('item_{}', '{}')", i, i))
+            .ok);
+    }
+    let cp = eng.execute("CHECKPOINT");
+    assert!(cp.ok, "CHECKPOINT failed: {}", cp.message);
+    assert!(cp.message.contains("4KB pages checkpointed"));
+
+    let stats = eng.execute("SHOW PAGER STATS");
+    assert!(stats.ok);
+    assert_eq!(stats.rows[0][1], "true");
+    assert_eq!(stats.rows[0][2], "4096");
+    let pages: u64 = stats.rows[0][3].parse().unwrap_or(0);
+    assert!(pages >= 1, "expected at least 1 4KB page");
+}
+
+#[test]
+fn test_where_between_and_is_null() {
+    let tmp = TempDb::new("luna_test_between_null");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE users (name, email)").ok);
+    assert!(eng.execute("INSERT INTO users VALUES ('Ali', 'ali@x.com')").ok);
+    assert!(eng.execute("INSERT INTO users VALUES ('Veli', '')").ok);
+    assert!(eng.execute("INSERT INTO users VALUES ('Ayse', 'NULL')").ok);
+    assert!(eng.execute("INSERT INTO users VALUES ('Can', 'can@x.com')").ok);
+
+    let bt = eng.execute("SELECT name FROM users WHERE id BETWEEN 2 AND 3");
+    assert!(bt.ok, "BETWEEN failed: {}", bt.message);
+    assert_eq!(bt.rows.len(), 2);
+
+    let nulls = eng.execute("SELECT name FROM users WHERE email IS NULL");
+    assert!(nulls.ok, "IS NULL failed: {}", nulls.message);
+    assert_eq!(nulls.rows.len(), 2);
+
+    let not_nulls = eng.execute("SELECT name FROM users WHERE email IS NOT NULL");
+    assert!(not_nulls.ok, "IS NOT NULL failed: {}", not_nulls.message);
+    assert_eq!(not_nulls.rows.len(), 2);
+}
+
+#[test]
+fn test_alter_table_rename_and_drop_column() {
+    let tmp = TempDb::new("luna_test_alter_rename_drop");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE t (a, b, c)").ok);
+    assert!(eng.execute("INSERT INTO t VALUES ('1', '2', '3')").ok);
+
+    let ren = eng.execute("ALTER TABLE t RENAME COLUMN b TO beta");
+    assert!(ren.ok, "RENAME COLUMN failed: {}", ren.message);
+
+    let sel1 = eng.execute("SELECT beta FROM t");
+    assert!(sel1.ok, "SELECT renamed col failed: {}", sel1.message);
+    assert_eq!(sel1.rows[0][0], "2");
+
+    let drp = eng.execute("ALTER TABLE t DROP COLUMN c");
+    assert!(drp.ok, "DROP COLUMN failed: {}", drp.message);
+
+    let sel2 = eng.execute("SELECT * FROM t");
+    assert!(sel2.ok);
+    assert_eq!(sel2.columns, vec!["id", "a", "beta"]);
+    assert_eq!(sel2.rows[0], vec!["1", "1", "2"]);
+}
