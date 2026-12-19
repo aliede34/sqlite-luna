@@ -29,7 +29,7 @@
   * **Integrity & Locking:** IEEE **CRC32** (`CHK:`) WAL checksums, `fsync` (`sync_data()`), exclusive `.lock` file per process, and `0600` Unix file permissions.
   * **4 KB Binary Pager & LRU Buffer Pool (`pager.rs`):** Slotted 4096-byte pages with CRC32 verification and dirty-page writeback.
 * **MVCC Time-Travel:** `SELECT ... FROM table AS OF VERSION <n>` and `SHOW VERSIONS`.
-* **Multiplayer Server, Web Studio & Replication:**
+* ** Server, Web Studio & Replication:**
   * Built-in **Web Studio UI** (`http://127.0.0.1:7432`), **HTTP/1.1 Keep-Alive**, **WAF** (path traversal/XSS/payload/rate-limit), fixed-size `ThreadPool` (`LUNA_WORKERS`), Prometheus **`/metrics`**, **`/api/health`**, and async **Leader-Follower Replication** (`LUNA_REPLICA_PEERS` -> `/api/replicate`).
   * TCP server (`127.0.0.1:7433`) and CLI REPL (`sqlite-luna-client`) with `LUNA_API_KEY` authentication (`AUTH <key>`) and multi-line SQL support.
 
