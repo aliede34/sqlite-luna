@@ -1619,7 +1619,7 @@ fn is_pid_alive(pid: u32) -> bool {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
-        true
+        false
     }
 }
 
@@ -1735,10 +1735,31 @@ struct EngineSnapshot {
     fts_indexes: HashMap<String, FtsIndex>,
 }
 
+thread_local! {
+    static CURRENT_SESSION_ID: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn current_session_key() -> u64 {
+    if let Some(id) = CURRENT_SESSION_ID.with(|c| c.get()) {
+        return id;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::thread::current().id().hash(&mut h);
+    h.finish()
+}
+
+struct SessionGuard(Option<u64>);
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        CURRENT_SESSION_ID.with(|c| c.set(self.0));
+    }
+}
+
 #[derive(Debug, Default)]
 struct TransactionState {
     active: bool,
-    owner_thread: Option<std::thread::ThreadId>,
+    owner_session: Option<u64>,
     snapshot: Option<EngineSnapshot>,
     wal_buffer: Vec<String>,
     has_writes: bool,
@@ -1766,6 +1787,7 @@ pub struct LunaEngine {
     mvcc_state: Arc<RwLock<MvccState>>,
     wal_lock: Arc<Mutex<()>>,
     last_wal_sync: Arc<Mutex<Option<Instant>>>,
+    last_wal_sync_error: Arc<Mutex<Option<String>>>,
     history: Arc<Mutex<Vec<QueryLogEntry>>>,
     oltp_queries: AtomicU64,
     olap_queries: AtomicU64,
@@ -1933,6 +1955,7 @@ impl LunaEngine {
             mvcc_state: Arc::new(RwLock::new(MvccState::default())),
             wal_lock: Arc::new(Mutex::new(())),
             last_wal_sync: Arc::new(Mutex::new(None)),
+            last_wal_sync_error: Arc::new(Mutex::new(None)),
             history: Arc::new(Mutex::new(Vec::new())),
             oltp_queries: AtomicU64::new(0),
             olap_queries: AtomicU64::new(0),
@@ -1971,7 +1994,7 @@ impl LunaEngine {
         let buffered = {
             let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
             if tx.active {
-                if tx.owner_thread != Some(std::thread::current().id()) {
+                if tx.owner_session != Some(current_session_key()) {
                     return Err(
                         "Write conflict: another session has an active transaction".into(),
                     );
@@ -2028,6 +2051,14 @@ impl LunaEngine {
     }
 
     fn maybe_sync_wal(&self, file: &File) -> Result<(), String> {
+        if let Some(prev_err) = self
+            .last_wal_sync_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(format!("Deferred WAL group-commit sync error: {}", prev_err));
+        }
         let group_commit_ms = std::env::var("LUNA_GROUP_COMMIT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u128>().ok())
@@ -2052,15 +2083,29 @@ impl LunaEngine {
             let wal_path = self.wal_path.clone();
             let wal_lock = self.wal_lock.clone();
             let last_sync = self.last_wal_sync.clone();
+            let last_err = self.last_wal_sync_error.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(remaining as u64));
                 if let Ok(_guard) = wal_lock.lock() {
-                    if let Ok(f) = OpenOptions::new().write(true).open(&wal_path) {
-                        if f.sync_data().is_ok() {
-                            if let Ok(mut l) = last_sync.lock() {
-                                *l = Some(Instant::now());
+                    match OpenOptions::new().write(true).open(&wal_path) {
+                        Ok(f) => match f.sync_data() {
+                            Ok(()) => {
+                                if let Ok(mut l) = last_sync.lock() {
+                                    *l = Some(Instant::now());
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(mut err_slot) = last_err.lock() {
+                                    *err_slot = Some(e.to_string());
+                                }
+                            }
+                        },
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            if let Ok(mut err_slot) = last_err.lock() {
+                                *err_slot = Some(e.to_string());
                             }
                         }
+                        Err(_) => {}
                     }
                 }
             });
@@ -2138,6 +2183,18 @@ impl LunaEngine {
                 message: res.message.clone(),
             });
         }
+    }
+
+    pub fn execute_in_session(&self, sql: &str, session_id: u64) -> QueryResult {
+        let prev = CURRENT_SESSION_ID.with(|c| c.replace(Some(session_id)));
+        let _guard = SessionGuard(prev);
+        self.execute(sql)
+    }
+
+    pub fn execute_batch_in_session(&self, sql_batch: &str, session_id: u64) -> QueryResult {
+        let prev = CURRENT_SESSION_ID.with(|c| c.replace(Some(session_id)));
+        let _guard = SessionGuard(prev);
+        self.execute_batch(sql_batch)
     }
 
     pub fn execute(&self, sql: &str) -> QueryResult {
@@ -3423,7 +3480,7 @@ impl LunaEngine {
                     .clone(),
             };
             tx.active = true;
-            tx.owner_thread = Some(std::thread::current().id());
+            tx.owner_session = Some(current_session_key());
             tx.snapshot = Some(snap);
             tx.wal_buffer.clear();
             tx.has_writes = false;
@@ -3451,7 +3508,7 @@ impl LunaEngine {
                         message: "No active transaction.".into(),
                     };
                 }
-                if tx.owner_thread != Some(std::thread::current().id()) {
+                if tx.owner_session != Some(current_session_key()) {
                     return QueryResult {
                         ok: false,
                         engine_core: "OLTP-Core",
@@ -3465,7 +3522,7 @@ impl LunaEngine {
                 let hw = tx.has_writes;
                 let snap = tx.snapshot.take();
                 tx.active = false;
-                tx.owner_thread = None;
+                tx.owner_session = None;
                 tx.has_writes = false;
                 (stmts, hw, snap)
             };
@@ -3519,7 +3576,7 @@ impl LunaEngine {
                         message: "No active transaction.".into(),
                     };
                 }
-                if tx.owner_thread != Some(std::thread::current().id()) {
+                if tx.owner_session != Some(current_session_key()) {
                     return QueryResult {
                         ok: false,
                         engine_core: "OLTP-Core",
@@ -3531,7 +3588,7 @@ impl LunaEngine {
                 }
                 tx.wal_buffer.clear();
                 tx.active = false;
-                tx.owner_thread = None;
+                tx.owner_session = None;
                 tx.has_writes = false;
                 tx.snapshot.take()
             };
@@ -3936,13 +3993,31 @@ impl LunaEngine {
                         pool.mark_dirty(pid);
                         written_pages += 1;
                     }
-                    if pool.flush_all().is_ok() {
+                    if let Err(e) = pool.flush_all() {
                         drop(pool);
-                        let _ = std::fs::rename(&pages_tmp, &pages_path);
-                        set_secure_permissions(&pages_path);
-                    } else {
                         let _ = std::fs::remove_file(&pages_tmp);
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!("Pager flush error: {}", e),
+                        };
                     }
+                    drop(pool);
+                    if let Err(e) = std::fs::rename(&pages_tmp, &pages_path) {
+                        let _ = std::fs::remove_file(&pages_tmp);
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!("Pager snapshot rename error: {}", e),
+                        };
+                    }
+                    set_secure_permissions(&pages_path);
                 }
                 (count, written_pages)
             };
@@ -4234,7 +4309,16 @@ impl LunaEngine {
                 _ => unreachable!(),
             }
             drop(tables);
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -4276,7 +4360,16 @@ impl LunaEngine {
                     message: format!("Index '{}' not found", idx_name),
                 };
             }
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -4339,7 +4432,16 @@ impl LunaEngine {
                 }
                 views.insert(view_name.clone(), view_sql);
             }
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -4369,7 +4471,16 @@ impl LunaEngine {
                     message: format!("View '{}' not found", view_name),
                 };
             }
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -4437,7 +4548,16 @@ impl LunaEngine {
                     }
                 }
                 drop(tables);
-                let _ = self.commit_write(trimmed, write_wal);
+                if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
                 return QueryResult {
                     ok: true,
                     engine_core: "OLTP-Core",
@@ -4522,7 +4642,16 @@ impl LunaEngine {
                 let table = Arc::make_mut(table_arc);
                 table.columns[col_idx] = new_col.clone();
                 drop(tables);
-                let _ = self.commit_write(trimmed, write_wal);
+                if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
                 return QueryResult {
                     ok: true,
                     engine_core: "OLTP-Core",
@@ -4596,7 +4725,16 @@ impl LunaEngine {
                 row.push(String::new());
             }
             drop(tables);
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -4747,7 +4885,16 @@ impl LunaEngine {
                 }),
             );
             drop(tables);
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -5051,7 +5198,16 @@ impl LunaEngine {
                         }
                     }
 
-                    let _ = self.commit_write(trimmed, write_wal);
+                    if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
                     return QueryResult {
                         ok: true,
                         engine_core: "OLTP-Core",
@@ -5144,7 +5300,16 @@ impl LunaEngine {
                 }
             }
 
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -5830,7 +5995,16 @@ impl LunaEngine {
                 }
             }
 
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -5869,7 +6043,16 @@ impl LunaEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|_, idx| idx.table_name != table_name);
 
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -6037,7 +6220,16 @@ impl LunaEngine {
                 }
             }
 
-            let _ = self.commit_write(trimmed, write_wal);
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",

@@ -126,31 +126,42 @@ fn get_or_spawn_peer_sender(peer: &str) -> mpsc::SyncSender<String> {
     let (tx, rx) = mpsc::sync_channel::<String>(REPLICATION_QUEUE_CAPACITY);
     let peer_owned = peer.to_string();
     thread::spawn(move || {
+        let backoff_ms = [50u64, 150, 300];
         while let Ok(sql) = rx.recv() {
             let api_key = std::env::var("LUNA_API_KEY").ok().filter(|k| !k.is_empty());
-            let ok = (|| -> std::io::Result<bool> {
-                let mut stream = TcpStream::connect(&peer_owned)?;
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
-                let auth_hdr = match &api_key {
-                    Some(k) => format!("X-API-Key: {}\r\n", k),
-                    None => String::new(),
-                };
-                let req = format!(
-                    "POST /api/replicate HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    peer_owned,
-                    auth_hdr,
-                    sql.len(),
-                    sql
-                );
-                stream.write_all(req.as_bytes())?;
-                stream.flush()?;
-                let mut reader = BufReader::new(stream);
-                let mut status_line = String::new();
-                reader.read_line(&mut status_line)?;
-                Ok(status_line.contains(" 200 "))
-            })();
-            if !matches!(ok, Ok(true)) {
+            let mut delivered = false;
+            for attempt in 0..=backoff_ms.len() {
+                let ok = (|| -> std::io::Result<bool> {
+                    let mut stream = TcpStream::connect(&peer_owned)?;
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+                    let auth_hdr = match &api_key {
+                        Some(k) => format!("X-API-Key: {}\r\n", k),
+                        None => String::new(),
+                    };
+                    let req = format!(
+                        "POST /api/replicate HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        peer_owned,
+                        auth_hdr,
+                        sql.len(),
+                        sql
+                    );
+                    stream.write_all(req.as_bytes())?;
+                    stream.flush()?;
+                    let mut reader = BufReader::new(stream);
+                    let mut status_line = String::new();
+                    reader.read_line(&mut status_line)?;
+                    Ok(status_line.contains(" 200 "))
+                })();
+                if matches!(ok, Ok(true)) {
+                    delivered = true;
+                    break;
+                }
+                if attempt < backoff_ms.len() {
+                    thread::sleep(std::time::Duration::from_millis(backoff_ms[attempt]));
+                }
+            }
+            if !delivered {
                 REPLICATION_ERRORS.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -165,7 +176,7 @@ fn replicate_to_peers(peers: &[String], sql: &str) {
     }
     for peer in peers {
         let tx = get_or_spawn_peer_sender(peer);
-        if tx.try_send(sql.to_string()).is_err() {
+        if tx.send(sql.to_string()).is_err() {
             REPLICATION_ERRORS.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2060,6 +2071,11 @@ fn handle_http(
                     g.0 = "luna.db".to_string();
                 }
                 if !delete_errors.is_empty() {
+                    if std::path::Path::new(&fname).exists() {
+                        if let Ok(reopened) = LunaEngine::open(&fname) {
+                            g.1.insert(fname.clone(), Arc::new(reopened));
+                        }
+                    }
                     (
                         "500 Internal Server Error",
                         "application/json",
@@ -2323,6 +2339,8 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: 
     };
     let mut reader = BufReader::new(cloned);
     let mut writer = stream;
+    static NEXT_TCP_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+    let session_id = NEXT_TCP_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let expected_key = std::env::var("LUNA_API_KEY").unwrap_or_default();
     let mut authenticated = expected_key.is_empty();
     loop {
@@ -2356,7 +2374,7 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: 
                 let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"Unauthorized\"}}");
                 let _ = writer.flush();
             } else {
-                let res = engine.execute_batch(sql);
+                let res = engine.execute_batch_in_session(sql, session_id);
                 if res.ok {
                     replicate_to_peers(&replica_peers, sql);
                 }
@@ -2423,9 +2441,19 @@ fn main() {
     let allow_unauth_remote = std::env::var("LUNA_ALLOW_UNAUTHENTICATED_REMOTE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let allow_plaintext_remote = std::env::var("LUNA_ALLOW_INSECURE_PLAINTEXT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     if !is_loopback && !has_api_key && !allow_unauth_remote {
         eprintln!(
             "[sqlite-luna-server] Refusing to bind on non-loopback '{}' without LUNA_API_KEY. Set LUNA_API_KEY or bind to 127.0.0.1.",
+            bind_host
+        );
+        std::process::exit(1);
+    }
+    if !is_loopback && !allow_plaintext_remote {
+        eprintln!(
+            "[sqlite-luna-server] Refusing plaintext listener on non-loopback '{}' (no native TLS). Place a TLS reverse proxy in front and bind to 127.0.0.1, or set LUNA_ALLOW_INSECURE_PLAINTEXT=1 explicitly.",
             bind_host
         );
         std::process::exit(1);
