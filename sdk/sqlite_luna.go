@@ -43,7 +43,20 @@ func (c *Client) request(method, path, body string) (string, error) {
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
-	return string(b), err
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(b))
+		if len(msg) > 512 {
+			msg = msg[:512] + "..."
+		}
+		if msg != "" {
+			return "", fmt.Errorf("sqlite-luna HTTP %d: %s", resp.StatusCode, msg)
+		}
+		return "", fmt.Errorf("sqlite-luna HTTP %d", resp.StatusCode)
+	}
+	return string(b), nil
 }
 
 func (c *Client) Query(sql string) (string, error) {

@@ -1955,26 +1955,39 @@ fn handle_http(
             } else {
                 let fname = format!("{}.db", raw_name);
                 let mut g = registry.lock().unwrap_or_else(|e| e.into_inner());
-                if !g.1.contains_key(&fname) {
+                let open_err = if !g.1.contains_key(&fname) {
                     match LunaEngine::open(&fname) {
                         Ok(new_eng) => {
                             g.1.insert(fname.clone(), Arc::new(new_eng));
+                            None
                         }
-                        Err(_e) => {
-                            return; // unreachable in normal flow; avoid panic
-                        }
+                        Err(e) => Some(e),
                     }
+                } else {
+                    None
+                };
+                if let Some(err_msg) = open_err {
+                    (
+                        "500 Internal Server Error",
+                        "application/json",
+                        format!(
+                            "{{\"ok\":false,\"message\":\"Veritabanı '{}' açılamadı: {}\"}}",
+                            json_escape(&fname),
+                            json_escape(&err_msg)
+                        ),
+                    )
+                } else {
+                    g.0 = fname.clone();
+                    (
+                        "200 OK",
+                        "application/json",
+                        format!(
+                            "{{\"ok\":true,\"active\":\"{}\",\"message\":\"Aktif veritabanı '{}' olarak değiştirildi.\"}}",
+                            json_escape(&fname),
+                            json_escape(&fname)
+                        ),
+                    )
                 }
-                g.0 = fname.clone();
-                (
-                    "200 OK",
-                    "application/json",
-                    format!(
-                        "{{\"ok\":true,\"active\":\"{}\",\"message\":\"Aktif veritabanı '{}' olarak değiştirildi.\"}}",
-                        json_escape(&fname),
-                        json_escape(&fname)
-                    ),
-                )
             }
         } else if method == "POST" && path == "/api/databases/delete" {
             let raw_name = body_part.trim().trim_end_matches(".db");
@@ -1992,22 +2005,48 @@ fn handle_http(
                 )
             } else {
                 let mut g = registry.lock().unwrap_or_else(|e| e.into_inner());
-                g.1.remove(&fname);
+                let removed_eng = g.1.remove(&fname);
+                drop(removed_eng);
+                let sidecars = [
+                    fname.clone(),
+                    format!("{}.wal", fname),
+                    format!("{}.lock", fname),
+                    format!("{}.pages", fname),
+                    format!("{}.wal.pages", fname),
+                ];
+                let mut delete_errors = Vec::new();
+                for path_str in &sidecars {
+                    if let Err(e) = std::fs::remove_file(path_str) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            delete_errors.push(format!("{}: {}", path_str, e));
+                        }
+                    }
+                }
                 if g.0 == fname {
                     g.0 = "luna.db".to_string();
                 }
-                let _ = std::fs::remove_file(&fname);
-                let _ = std::fs::remove_file(format!("{}.lock", fname));
-                let _ = std::fs::remove_file(format!("{}.pages", fname));
-                (
-                    "200 OK",
-                    "application/json",
-                    format!(
-                        "{{\"ok\":true,\"active\":\"{}\",\"message\":\"Veritabanı '{}' silindi.\"}}",
-                        json_escape(&g.0),
-                        json_escape(&fname)
-                    ),
-                )
+                if !delete_errors.is_empty() {
+                    (
+                        "500 Internal Server Error",
+                        "application/json",
+                        format!(
+                            "{{\"ok\":false,\"active\":\"{}\",\"message\":\"Veritabanı '{}' kısmen silinemedi: {}\"}}",
+                            json_escape(&g.0),
+                            json_escape(&fname),
+                            json_escape(&delete_errors.join("; "))
+                        ),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "application/json",
+                        format!(
+                            "{{\"ok\":true,\"active\":\"{}\",\"message\":\"Veritabanı '{}' silindi.\"}}",
+                            json_escape(&g.0),
+                            json_escape(&fname)
+                        ),
+                    )
+                }
             }
         } else if method == "GET" && path == "/api/cluster" {
             let peers_env = std::env::var("LUNA_REPLICA_PEERS").unwrap_or_default();
@@ -2224,6 +2263,26 @@ fn handle_http(
     }
 }
 
+const MAX_TCP_LINE_BYTES: usize = 1_048_576;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| format!("Read error: {}", e))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "Request line exceeds maximum allowed size ({} bytes)",
+            max_bytes
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: Arc<Vec<String>>) {
     let Ok(cloned) = stream.try_clone() else {
         return;
@@ -2232,8 +2291,20 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: 
     let mut writer = stream;
     let expected_key = std::env::var("LUNA_API_KEY").unwrap_or_default();
     let mut authenticated = expected_key.is_empty();
-    let mut line = String::new();
-    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_TCP_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(err_msg) => {
+                let _ = writeln!(
+                    writer,
+                    "{{\"ok\":false,\"error\":\"{}\"}}",
+                    json_escape(&err_msg)
+                );
+                let _ = writer.flush();
+                break;
+            }
+        };
         let sql = line.trim();
         if sql.eq_ignore_ascii_case("QUIT") || sql.eq_ignore_ascii_case("EXIT") {
             break;
@@ -2245,7 +2316,6 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: 
                         authenticated = true;
                         let _ = writeln!(writer, "{{\"ok\":true,\"message\":\"Authenticated\"}}");
                         let _ = writer.flush();
-                        line.clear();
                         continue;
                     }
                 }
@@ -2261,7 +2331,6 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: 
                 let _ = writer.flush();
             }
         }
-        line.clear();
     }
 }
 
@@ -2467,5 +2536,26 @@ mod tests {
         assert!(should_keep_alive(
             "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive"
         ));
+    }
+
+    #[test]
+    fn test_read_bounded_line_normal_oversized_and_unterminated() {
+        let mut cursor = std::io::Cursor::new(b"SELECT 1;\n".to_vec());
+        let line = read_bounded_line(&mut cursor, 64).unwrap();
+        assert_eq!(line.as_deref(), Some("SELECT 1;\n"));
+        assert_eq!(read_bounded_line(&mut cursor, 64).unwrap(), None);
+
+        // Oversized line with newline
+        let mut long_with_nl = vec![b'A'; 100];
+        long_with_nl.push(b'\n');
+        let mut c2 = std::io::Cursor::new(long_with_nl);
+        let err = read_bounded_line(&mut c2, 64).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed size"));
+
+        // Unterminated oversized input (no newline)
+        let long_unterminated = vec![b'B'; 100];
+        let mut c3 = std::io::Cursor::new(long_unterminated);
+        let err2 = read_bounded_line(&mut c3, 64).unwrap_err();
+        assert!(err2.contains("exceeds maximum allowed size"));
     }
 }
