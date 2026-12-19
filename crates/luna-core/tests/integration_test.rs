@@ -988,3 +988,37 @@ fn test_batch_persists_successful_prefix_on_later_error() {
         "successful batch prefix must be persisted to WAL across reopen"
     );
 }
+
+#[test]
+fn test_reject_malicious_xss_table_identifier() {
+    let tmp = TempDb::new("luna_test_xss_ident");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    let bad = eng.execute("CREATE TABLE bad');alert(1);// (x)");
+    assert!(!bad.ok, "malicious table identifier must be rejected");
+    let bad2 = eng.execute("CREATE TABLE <script> (x)");
+    assert!(!bad2.ok, "HTML tag table identifier must be rejected");
+    assert!(eng.execute("CREATE TABLE safe_table_1 (x)").ok);
+}
+
+#[test]
+fn test_transaction_isolated_per_session_thread() {
+    let tmp = TempDb::new("luna_test_tx_isolation");
+    let eng = std::sync::Arc::new(LunaEngine::open(&tmp.db).expect("open failed"));
+    assert!(eng.execute("CREATE TABLE acc (val)").ok);
+    assert!(eng.execute("INSERT INTO acc VALUES ('init')").ok);
+    assert!(eng.execute("BEGIN").ok);
+    assert!(eng.execute("INSERT INTO acc VALUES ('in_tx')").ok);
+
+    let eng2 = std::sync::Arc::clone(&eng);
+    let handle = std::thread::spawn(move || {
+        let r_rb = eng2.execute("ROLLBACK");
+        assert!(!r_rb.ok, "other thread must not rollback another session's tx");
+        let r_cm = eng2.execute("COMMIT");
+        assert!(!r_cm.ok, "other thread must not commit another session's tx");
+    });
+    handle.join().unwrap();
+
+    // Owner thread can still commit cleanly
+    assert!(eng.execute("COMMIT").ok);
+    assert_eq!(eng.execute("SELECT COUNT(*) FROM acc").rows[0][0], "2");
+}

@@ -3,9 +3,11 @@ services:
     build: .
     container_name: luna-leader
     ports:
-      - "7432:7432"
-      - "7433:7433"
+      - "127.0.0.1:7432:7432"
+      - "127.0.0.1:7433:7433"
     environment:
+      - LUNA_BIND_ADDR=0.0.0.0
+      - LUNA_API_KEY=${LUNA_API_KEY:?LUNA_API_KEY must be set}
       - LUNA_REPLICA_PEERS=http://luna-follower:7432
       - LUNA_AUTO_BACKUP_SECS=300
     volumes:
@@ -18,8 +20,11 @@ services:
     build: .
     container_name: luna-follower
     ports:
-      - "7434:7432"
-      - "7435:7433"
+      - "127.0.0.1:7434:7432"
+      - "127.0.0.1:7435:7433"
+    environment:
+      - LUNA_BIND_ADDR=0.0.0.0
+      - LUNA_API_KEY=${LUNA_API_KEY:?LUNA_API_KEY must be set}
     volumes:
       - luna_follower_data:/data
     restart: unless-stopped

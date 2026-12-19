@@ -1738,6 +1738,7 @@ struct EngineSnapshot {
 #[derive(Debug, Default)]
 struct TransactionState {
     active: bool,
+    owner_thread: Option<std::thread::ThreadId>,
     snapshot: Option<EngineSnapshot>,
     wal_buffer: Vec<String>,
     has_writes: bool,
@@ -1970,6 +1971,11 @@ impl LunaEngine {
         let buffered = {
             let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
             if tx.active {
+                if tx.owner_thread != Some(std::thread::current().id()) {
+                    return Err(
+                        "Write conflict: another session has an active transaction".into(),
+                    );
+                }
                 if sql.contains('\n') || sql.contains('\r') {
                     return Err(
                         "WAL injection prevented: newlines not allowed in single-line WAL".into(),
@@ -3417,6 +3423,7 @@ impl LunaEngine {
                     .clone(),
             };
             tx.active = true;
+            tx.owner_thread = Some(std::thread::current().id());
             tx.snapshot = Some(snap);
             tx.wal_buffer.clear();
             tx.has_writes = false;
@@ -3444,10 +3451,21 @@ impl LunaEngine {
                         message: "No active transaction.".into(),
                     };
                 }
+                if tx.owner_thread != Some(std::thread::current().id()) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "Transaction belongs to another session.".into(),
+                    };
+                }
                 let stmts = std::mem::take(&mut tx.wal_buffer);
                 let hw = tx.has_writes;
                 let snap = tx.snapshot.take();
                 tx.active = false;
+                tx.owner_thread = None;
                 tx.has_writes = false;
                 (stmts, hw, snap)
             };
@@ -3501,8 +3519,19 @@ impl LunaEngine {
                         message: "No active transaction.".into(),
                     };
                 }
+                if tx.owner_thread != Some(std::thread::current().id()) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "Transaction belongs to another session.".into(),
+                    };
+                }
                 tx.wal_buffer.clear();
                 tx.active = false;
+                tx.owner_thread = None;
                 tx.has_writes = false;
                 tx.snapshot.take()
             };
@@ -4592,6 +4621,25 @@ impl LunaEngine {
                 };
             };
             let table_name = rest[..paren_idx].trim().to_string();
+            let valid_table_name = !table_name.is_empty()
+                && table_name.len() <= 128
+                && table_name.chars().enumerate().all(|(i, c)| {
+                    if i == 0 {
+                        c.is_ascii_alphabetic() || c == '_'
+                    } else {
+                        c.is_ascii_alphanumeric() || c == '_'
+                    }
+                });
+            if !valid_table_name {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Invalid table identifier: '{}'", table_name),
+                };
+            }
             let cols_raw = rest[paren_idx + 1..].trim().trim_end_matches(')');
             let items = split_sql_items_top_level(cols_raw);
             let mut columns: Vec<String> = Vec::new();

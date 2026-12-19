@@ -80,10 +80,14 @@ fn parse_replica_peers(raw: &str) -> Vec<String> {
             if trimmed.is_empty() {
                 return None;
             }
-            let without_scheme = trimmed
-                .strip_prefix("http://")
-                .or_else(|| trimmed.strip_prefix("https://"))
-                .unwrap_or(trimmed);
+            if trimmed.to_ascii_lowercase().starts_with("https://") {
+                eprintln!(
+                    "[sqlite-luna-server] Refusing to silently downgrade HTTPS replica peer '{}' to plaintext HTTP (TLS not supported by std-only client).",
+                    trimmed
+                );
+                return None;
+            }
+            let without_scheme = trimmed.strip_prefix("http://").unwrap_or(trimmed);
             let host_port = without_scheme.split('/').next().unwrap_or("").trim();
             if host_port.is_empty() {
                 None
@@ -109,18 +113,23 @@ fn is_mutating_sql(sql: &str) -> bool {
     })
 }
 
-fn replicate_to_peers(peers: &[String], sql: &str) {
-    if peers.is_empty() || !is_mutating_sql(sql) {
-        return;
-    }
-    let peers = peers.to_vec();
-    let sql = sql.to_string();
-    let api_key = std::env::var("LUNA_API_KEY").ok().filter(|k| !k.is_empty());
+const REPLICATION_QUEUE_CAPACITY: usize = 1024;
 
+fn get_or_spawn_peer_sender(peer: &str) -> mpsc::SyncSender<String> {
+    static PEER_QUEUES: OnceLock<Mutex<HashMap<String, mpsc::SyncSender<String>>>> =
+        OnceLock::new();
+    let map = PEER_QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = guard.get(peer) {
+        return tx.clone();
+    }
+    let (tx, rx) = mpsc::sync_channel::<String>(REPLICATION_QUEUE_CAPACITY);
+    let peer_owned = peer.to_string();
     thread::spawn(move || {
-        for peer in &peers {
+        while let Ok(sql) = rx.recv() {
+            let api_key = std::env::var("LUNA_API_KEY").ok().filter(|k| !k.is_empty());
             let ok = (|| -> std::io::Result<bool> {
-                let mut stream = TcpStream::connect(peer)?;
+                let mut stream = TcpStream::connect(&peer_owned)?;
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
                 let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
                 let auth_hdr = match &api_key {
@@ -129,7 +138,7 @@ fn replicate_to_peers(peers: &[String], sql: &str) {
                 };
                 let req = format!(
                     "POST /api/replicate HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    peer,
+                    peer_owned,
                     auth_hdr,
                     sql.len(),
                     sql
@@ -146,6 +155,20 @@ fn replicate_to_peers(peers: &[String], sql: &str) {
             }
         }
     });
+    guard.insert(peer.to_string(), tx.clone());
+    tx
+}
+
+fn replicate_to_peers(peers: &[String], sql: &str) {
+    if peers.is_empty() || !is_mutating_sql(sql) {
+        return;
+    }
+    for peer in peers {
+        let tx = get_or_spawn_peer_sender(peer);
+        if tx.try_send(sql.to_string()).is_err() {
+            REPLICATION_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 fn format_metrics(engine: &LunaEngine) -> String {
@@ -1060,7 +1083,7 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
         return;
       }
       el.innerHTML = filtered.map(t => `
-        <div class="tree-item d-flex align-items-center justify-content-between ${selectedTable === t.name ? 'active' : ''}" onclick="selectTable('${esc(t.name)}')">
+        <div class="tree-item d-flex align-items-center justify-content-between ${selectedTable === t.name ? 'active' : ''}" data-action="select-table" data-table="${esc(t.name)}">
           <span class="text-truncate"><i class="bi bi-table me-2 opacity-75"></i>${esc(t.name)}</span>
           <span class="badge bg-body-secondary text-body-emphasis">${t.rows}</span>
         </div>
@@ -1089,9 +1112,9 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
           <td><span class="badge text-bg-secondary">${t.rows}</span></td>
           <td class="text-end">
             <div class="btn-group btn-group-sm">
-              <button class="btn btn-outline-primary" onclick="selectTable('${esc(t.name)}')">Gözat</button>
-              <button class="btn btn-outline-secondary" onclick="selectedTable='${esc(t.name)}';switchTab('structure')">Yapı</button>
-              <button class="btn btn-outline-success" onclick="selectedTable='${esc(t.name)}';switchTab('insert')">Ekle</button>
+              <button class="btn btn-outline-primary" data-action="select-table" data-table="${esc(t.name)}">Gözat</button>
+              <button class="btn btn-outline-secondary" data-action="struct-table" data-table="${esc(t.name)}">Yapı</button>
+              <button class="btn btn-outline-success" data-action="insert-table" data-table="${esc(t.name)}">Ekle</button>
             </div>
           </td>
         </tr>`).join('');
@@ -1130,8 +1153,8 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
         <td>${i + 1}</td>
         <td class="fw-semibold">${esc(c)}</td>
         <td class="text-end text-nowrap">
-          <button class="btn btn-sm btn-outline-warning py-0 me-1" onclick="renameColumn('${esc(c)}')"><i class="bi bi-pencil me-1"></i>Yeniden Adlandır</button>
-          <button class="btn btn-sm btn-outline-danger py-0" onclick="dropColumn('${esc(c)}')"><i class="bi bi-trash me-1"></i>Sil</button>
+          <button class="btn btn-sm btn-outline-warning py-0 me-1" data-action="rename-col" data-col="${esc(c)}"><i class="bi bi-pencil me-1"></i>Yeniden Adlandır</button>
+          <button class="btn btn-sm btn-outline-danger py-0" data-action="drop-col" data-col="${esc(c)}"><i class="bi bi-trash me-1"></i>Sil</button>
         </td>
       </tr>`).join('');
       h += '</tbody></table>';
@@ -1590,6 +1613,17 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       if (settingsModal) settingsModal.hide();
       showToast(d.ok, 'Varsayılan ayarlar .db dosyasına kaydedildi.');
     }
+
+    document.addEventListener('click', e => {
+      const target = e.target.closest('[data-action]');
+      if (!target) return;
+      const act = target.dataset.action;
+      if (act === 'select-table') selectTable(target.dataset.table);
+      else if (act === 'struct-table') { selectedTable = target.dataset.table; renderTableTree(); updateBreadcrumb(); switchTab('structure'); }
+      else if (act === 'insert-table') { selectedTable = target.dataset.table; renderTableTree(); updateBreadcrumb(); switchTab('insert'); }
+      else if (act === 'rename-col') renameColumn(target.dataset.col);
+      else if (act === 'drop-col') dropColumn(target.dataset.col);
+    });
 
     initTheme();
     loadSettingsFromDb();
@@ -2377,15 +2411,36 @@ fn main() {
         }
     }
 
+    let bind_host = std::env::var("LUNA_BIND_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let is_loopback = bind_host == "127.0.0.1" || bind_host == "::1" || bind_host == "localhost";
+    let has_api_key = std::env::var("LUNA_API_KEY")
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false);
+    let allow_unauth_remote = std::env::var("LUNA_ALLOW_UNAUTHENTICATED_REMOTE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !is_loopback && !has_api_key && !allow_unauth_remote {
+        eprintln!(
+            "[sqlite-luna-server] Refusing to bind on non-loopback '{}' without LUNA_API_KEY. Set LUNA_API_KEY or bind to 127.0.0.1.",
+            bind_host
+        );
+        std::process::exit(1);
+    }
+
     let web_engine = Arc::clone(&engine);
     let web_pool = Arc::clone(&pool);
     let web_peers = Arc::clone(&replica_peers);
     let rate_map = Arc::new(Mutex::new(HashMap::<String, (u32, Instant)>::new()));
+    let web_bind = format!("{}:7432", bind_host);
     thread::spawn(move || {
-        let listener = TcpListener::bind("0.0.0.0:7432").expect("Failed to bind Web UI on 7432");
+        let listener = TcpListener::bind(&web_bind).expect("Failed to bind Web UI on 7432");
         println!(
-            "[sqlite-luna-server] Web Paneli + WAF: http://127.0.0.1:7432 (workers: {})",
-            workers
+            "[sqlite-luna-server] Web Paneli + WAF: http://{} (workers: {})",
+            web_bind, workers
         );
         for stream in listener.incoming().flatten() {
             let eng = Arc::clone(&web_engine);
@@ -2395,10 +2450,11 @@ fn main() {
         }
     });
 
-    let tcp_listener = TcpListener::bind("0.0.0.0:7433").expect("Failed to bind TCP on 7433");
+    let tcp_bind = format!("{}:7433", bind_host);
+    let tcp_listener = TcpListener::bind(&tcp_bind).expect("Failed to bind TCP on 7433");
     println!(
-        "[sqlite-luna-server] TCP Sunucu: 127.0.0.1:7433 (DB: {})",
-        db_path
+        "[sqlite-luna-server] TCP Sunucu: {} (DB: {})",
+        tcp_bind, db_path
     );
     for stream in tcp_listener.incoming().flatten() {
         let eng = Arc::clone(&engine);
@@ -2484,9 +2540,10 @@ mod tests {
     fn test_parse_replica_peers() {
         assert!(parse_replica_peers("").is_empty());
         assert!(parse_replica_peers(" , , ").is_empty());
+        // https:// must be rejected rather than silently downgraded to plaintext HTTP
         assert_eq!(
             parse_replica_peers("http://10.0.0.2:7432, https://10.0.0.3:7432/ , 10.0.0.4:7432"),
-            vec!["10.0.0.2:7432", "10.0.0.3:7432", "10.0.0.4:7432"]
+            vec!["10.0.0.2:7432", "10.0.0.4:7432"]
         );
     }
 
