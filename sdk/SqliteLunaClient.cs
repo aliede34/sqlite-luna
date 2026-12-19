@@ -65,5 +65,25 @@ namespace SqliteLuna
         {
             return QueryAsync($"EXPLAIN {sql}");
         }
+
+        public Task<string> BatchAsync(string sql)
+        {
+            return RequestAsync(HttpMethod.Post, "/api/batch", sql);
+        }
+
+        public Task<string> ClusterAsync()
+        {
+            return RequestAsync(HttpMethod.Get, "/api/cluster");
+        }
+
+        public Task<string> PerfAsync()
+        {
+            return RequestAsync(HttpMethod.Get, "/api/perf");
+        }
+
+        public Task<string> DatabasesAsync()
+        {
+            return RequestAsync(HttpMethod.Get, "/api/databases");
+        }
     }
 }

@@ -816,11 +816,15 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       ['GROUP BY', () => `SELECT role, COUNT(*) FROM ${selectedTable || 't'} GROUP BY role;`],
       ['IS NULL', () => `SELECT * FROM ${selectedTable || 't'} WHERE name IS NOT NULL;`],
       ['BETWEEN', () => `SELECT * FROM ${selectedTable || 't'} WHERE id BETWEEN 1 AND 10;`],
+      ['DISTINCT', () => `SELECT DISTINCT role FROM ${selectedTable || 't'};`],
+      ['UNION', () => `SELECT name FROM t1 UNION SELECT name FROM t2;`],
+      ['WITH CTE', () => `WITH top_rows AS (SELECT * FROM ${selectedTable || 't'} LIMIT 10) SELECT * FROM top_rows;`],
       ['VECTOR', () => `SELECT VECTOR_SEARCH(${selectedTable || 'docs'}, '[0.1, 0.2, 0.3]', 5);`],
       ['FTS', () => `SELECT FULLTEXT_SEARCH(${selectedTable || 'docs'}, 'luna', 5);`],
       ['TIME-TRAVEL', () => `SELECT * FROM ${selectedTable || 't'} AS OF VERSION 1;`],
       ['VERSIONS', () => `SHOW VERSIONS;`],
       ['CHECKPOINT', () => `CHECKPOINT;`],
+      ['VERIFY PAGER', () => `VERIFY PAGER;`],
     ];
 
     function renderSnippets() {
@@ -2230,6 +2234,63 @@ fn handle_http(
                     saved, saved
                 ),
             )
+        } else if method == "GET" && path == "/api/saved-queries" {
+            let _ = engine.execute("CREATE TABLE _luna_saved_queries (qname, qsql);");
+            let res = engine.execute("SELECT qname, qsql FROM _luna_saved_queries;");
+            let items: Vec<String> = res
+                .rows
+                .iter()
+                .filter(|r| r.len() >= 2 && !r[0].is_empty())
+                .map(|r| {
+                    format!(
+                        "{{\"name\":\"{}\",\"sql\":\"{}\"}}",
+                        json_escape(&r[0]),
+                        json_escape(&r[1])
+                    )
+                })
+                .collect();
+            (
+                "200 OK",
+                "application/json",
+                format!("{{\"ok\":true,\"queries\":[{}]}}", items.join(",")),
+            )
+        } else if method == "POST" && path == "/api/saved-queries" {
+            let _ = engine.execute("CREATE TABLE _luna_saved_queries (qname, qsql);");
+            if let Some((name_raw, sql_raw)) = body_part.split_once('\n') {
+                let qname = name_raw.trim().replace('\'', "''");
+                let qsql = sql_raw.trim().replace('\'', "''");
+                if !qname.is_empty() && !qsql.is_empty() {
+                    let _ = engine.execute(&format!(
+                        "DELETE FROM _luna_saved_queries WHERE qname = '{}';",
+                        qname
+                    ));
+                    let ins = engine.execute(&format!(
+                        "INSERT INTO _luna_saved_queries VALUES ('{}', '{}');",
+                        qname, qsql
+                    ));
+                    (
+                        "200 OK",
+                        "application/json",
+                        format!(
+                            "{{\"ok\":{},\"message\":\"Sorgu '{}' .db dosyasına kaydedildi.\"}}",
+                            ins.ok,
+                            json_escape(name_raw.trim())
+                        ),
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"ok\":false,\"message\":\"Sorgu adı ve SQL boş olamaz.\"}".to_string(),
+                    )
+                }
+            } else {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"message\":\"Beklenen format: ad\\nsql\"}".to_string(),
+                )
+            }
         } else if method == "GET" && path == "/api/tables" {
             let tbls = engine.list_tables();
             let items: Vec<String> = tbls

@@ -35,3 +35,15 @@ class LunaClient:
 
     def explain(self, sql):
         return self.query(f"EXPLAIN {sql}")
+
+    def batch(self, sql):
+        return self._request("/api/batch", method="POST", body=sql)
+
+    def cluster(self):
+        return self._request("/api/cluster")
+
+    def perf(self):
+        return self._request("/api/perf")
+
+    def databases(self):
+        return self._request("/api/databases")

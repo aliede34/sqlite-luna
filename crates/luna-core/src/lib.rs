@@ -1695,13 +1695,108 @@ pub struct ForeignKey {
     pub ref_col: String,
 }
 
+const ROW_CHUNK_SIZE: u64 = 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct ChunkedRows {
+    chunks: BTreeMap<u64, Arc<BTreeMap<u64, Vec<String>>>>,
+    len: usize,
+}
+
+impl ChunkedRows {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn chunk_id(id: u64) -> u64 {
+        id / ROW_CHUNK_SIZE
+    }
+
+    pub fn contains_key(&self, id: &u64) -> bool {
+        self.chunks
+            .get(&Self::chunk_id(*id))
+            .is_some_and(|c| c.contains_key(id))
+    }
+
+    pub fn get(&self, id: &u64) -> Option<&Vec<String>> {
+        self.chunks
+            .get(&Self::chunk_id(*id))
+            .and_then(|c| c.get(id))
+    }
+
+    pub fn insert(&mut self, id: u64, row: Vec<String>) -> Option<Vec<String>> {
+        let cid = Self::chunk_id(id);
+        let chunk_arc = self
+            .chunks
+            .entry(cid)
+            .or_insert_with(|| Arc::new(BTreeMap::new()));
+        let chunk = Arc::make_mut(chunk_arc);
+        let prev = chunk.insert(id, row);
+        if prev.is_none() {
+            self.len += 1;
+        }
+        prev
+    }
+
+    pub fn remove(&mut self, id: &u64) -> Option<Vec<String>> {
+        let cid = Self::chunk_id(*id);
+        let chunk_arc = self.chunks.get_mut(&cid)?;
+        let chunk = Arc::make_mut(chunk_arc);
+        let removed = chunk.remove(id);
+        if removed.is_some() {
+            self.len = self.len.saturating_sub(1);
+            if chunk.is_empty() {
+                self.chunks.remove(&cid);
+            }
+        }
+        removed
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &Vec<String>)> {
+        self.chunks.values().flat_map(|c| c.iter())
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Vec<String>> {
+        self.chunks.values().flat_map(|c| c.values())
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Vec<String>> {
+        self.chunks
+            .values_mut()
+            .flat_map(|c| Arc::make_mut(c).values_mut())
+    }
+
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.len = 0;
+    }
+}
+
+impl<'a> IntoIterator for &'a ChunkedRows {
+    type Item = (&'a u64, &'a Vec<String>);
+    type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Table {
     pub name: String,
     pub columns: Vec<String>,
     pub constraints: Vec<ColumnConstraint>,
     pub foreign_keys: Vec<ForeignKey>,
-    pub rows: BTreeMap<u64, Vec<String>>,
+    pub rows: ChunkedRows,
     pub next_id: u64,
 }
 
@@ -3443,6 +3538,99 @@ impl LunaEngine {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
 
+        if upper.starts_with("WITH ") {
+            let rest = trimmed[5..].trim();
+            if let Some(as_idx) = find_word_outside_quotes_and_parens(rest, "AS") {
+                let cte_name = rest[..as_idx].trim().to_string();
+                let after_as = rest[as_idx + 2..].trim();
+                if after_as.starts_with('(') {
+                    let mut depth = 0i32;
+                    let mut close_idx = None;
+                    let mut in_sq = false;
+                    for (idx, ch) in after_as.char_indices() {
+                        match ch {
+                            '\'' => in_sq = !in_sq,
+                            '(' if !in_sq => depth += 1,
+                            ')' if !in_sq => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close_idx = Some(idx);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(cidx) = close_idx {
+                        let cte_sql = after_as[1..cidx].trim().to_string();
+                        let outer_sql = after_as[cidx + 1..].trim();
+                        if !cte_name.is_empty() && !cte_sql.is_empty() && !outer_sql.is_empty() {
+                            let prev_view = self
+                                .views
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(cte_name.clone(), cte_sql);
+                            let mut res = self.execute_internal(outer_sql, false);
+                            let mut views = self.views.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(old) = prev_view {
+                                views.insert(cte_name, old);
+                            } else {
+                                views.remove(&cte_name);
+                            }
+                            res.elapsed_us = start.elapsed().as_micros();
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
+
+        if upper.starts_with("SELECT ") {
+            if let Some(u_idx) = find_word_outside_quotes_and_parens(trimmed, "UNION") {
+                let lhs_sql = trimmed[..u_idx].trim();
+                let mut rhs_raw = trimmed[u_idx + 5..].trim();
+                let is_all = if rhs_raw.to_ascii_uppercase().starts_with("ALL ") {
+                    rhs_raw = rhs_raw[4..].trim();
+                    true
+                } else {
+                    false
+                };
+                let mut lhs_res = self.execute_internal(lhs_sql, false);
+                if !lhs_res.ok {
+                    return lhs_res;
+                }
+                let rhs_res = self.execute_internal(rhs_raw, false);
+                if !rhs_res.ok {
+                    return rhs_res;
+                }
+                let mut combined = lhs_res.rows;
+                combined.extend(rhs_res.rows);
+                if !is_all {
+                    let mut seen = HashSet::new();
+                    combined.retain(|r| seen.insert(r.clone()));
+                }
+                let cnt = combined.len();
+                lhs_res.rows = combined;
+                lhs_res.engine_core = "OLAP-Core";
+                lhs_res.elapsed_us = start.elapsed().as_micros();
+                lhs_res.message = format!("{} row(s) returned (UNION{}).", cnt, if is_all { " ALL" } else { "" });
+                return lhs_res;
+            }
+        }
+
+        if upper.starts_with("SELECT DISTINCT ") {
+            let rewritten = format!("SELECT {}", &trimmed[16..]);
+            let mut res = self.execute_internal(&rewritten, false);
+            if res.ok {
+                let mut seen = HashSet::new();
+                res.rows.retain(|r| seen.insert(r.clone()));
+                let cnt = res.rows.len();
+                res.elapsed_us = start.elapsed().as_micros();
+                res.message = format!("{} distinct row(s) returned.", cnt);
+            }
+            return res;
+        }
+
         if upper == "BEGIN" || upper == "BEGIN TRANSACTION" {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4056,6 +4244,68 @@ impl LunaEngine {
                     pages_written
                 ),
             };
+        }
+
+        if upper == "VERIFY PAGER" {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let pages_path = PathBuf::from(format!("{}.pages", self.wal_path.display()));
+            if !pages_path.exists() {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Pager snapshot '{}' not found. Run CHECKPOINT first.", pages_path.display()),
+                };
+            }
+            match pager::Pager::open(&pages_path) {
+                Ok(mut p) => {
+                    let total = p.page_count();
+                    let mut verified = 0u32;
+                    let mut tuples = 0usize;
+                    for pid in 0..total {
+                        match p.read_page(pid) {
+                            Ok(page) => {
+                                verified += 1;
+                                for sid in 0..page.slot_count() {
+                                    if page.get_tuple(sid).is_some() {
+                                        tuples += 1;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                return QueryResult {
+                                    ok: false,
+                                    engine_core: "OLAP-Core",
+                                    elapsed_us: start.elapsed().as_micros(),
+                                    columns: vec![],
+                                    rows: vec![],
+                                    message: format!("Pager corruption at page {}: {}", pid, e),
+                                };
+                            }
+                        }
+                    }
+                    return QueryResult {
+                        ok: true,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec!["verified_pages".into(), "total_tuples".into(), "status".into()],
+                        rows: vec![vec![verified.to_string(), tuples.to_string(), "OK".into()]],
+                        message: format!("Verified {} x 4KB pages ({} tuples, CRC32 OK).", verified, tuples),
+                    };
+                }
+                Err(e) => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Failed to open pager snapshot: {}", e),
+                    };
+                }
+            }
         }
 
         if upper == "SHOW PAGER STATS" {
@@ -4880,7 +5130,7 @@ impl LunaEngine {
                     columns,
                     constraints,
                     foreign_keys,
-                    rows: BTreeMap::new(),
+                    rows: ChunkedRows::new(),
                     next_id: 1,
                 }),
             );
@@ -5833,7 +6083,7 @@ impl LunaEngine {
                 if !vres.ok {
                     return vres;
                 }
-                let mut vrows = BTreeMap::new();
+                let mut vrows = ChunkedRows::new();
                 for (i, r) in vres.rows.into_iter().enumerate() {
                     vrows.insert((i + 1) as u64, r);
                 }

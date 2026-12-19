@@ -37,4 +37,20 @@ export class LunaClient {
   explain(sql) {
     return this.query(`EXPLAIN ${sql}`);
   }
+
+  batch(sql) {
+    return this._request('POST', '/api/batch', sql);
+  }
+
+  cluster() {
+    return this._request('GET', '/api/cluster');
+  }
+
+  perf() {
+    return this._request('GET', '/api/perf');
+  }
+
+  databases() {
+    return this._request('GET', '/api/databases');
+  }
 }

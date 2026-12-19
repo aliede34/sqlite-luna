@@ -1022,3 +1022,62 @@ fn test_transaction_isolated_per_session_thread() {
     assert!(eng.execute("COMMIT").ok);
     assert_eq!(eng.execute("SELECT COUNT(*) FROM acc").rows[0][0], "2");
 }
+
+#[test]
+fn test_chunked_rows_multi_chunk_and_verify_pager() {
+    let tmp = TempDb::new("luna_test_chunked_pager");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE big (val, grp)").ok);
+    let mut batch = String::new();
+    for i in 0..2200 {
+        batch.push_str(&format!(
+            "INSERT INTO big VALUES ('v{}', 'g{}');\n",
+            i,
+            i % 5
+        ));
+    }
+    let res = eng.execute_batch(&batch);
+    assert!(res.ok, "batch insert failed: {}", res.message);
+    assert_eq!(eng.execute("SELECT COUNT(*) FROM big").rows[0][0], "2200");
+    assert!(eng.execute("UPDATE big SET val = 'updated' WHERE id = 1500").ok);
+    assert_eq!(
+        eng.execute("SELECT val FROM big WHERE id = 1500").rows[0][0],
+        "updated"
+    );
+    assert!(eng.execute("DELETE FROM big WHERE id = 1500").ok);
+    assert_eq!(eng.execute("SELECT COUNT(*) FROM big").rows[0][0], "2199");
+
+    assert!(eng.execute("CHECKPOINT").ok);
+    let vp = eng.execute("VERIFY PAGER");
+    assert!(vp.ok, "VERIFY PAGER failed: {}", vp.message);
+    assert_eq!(vp.rows[0][2], "OK");
+}
+
+#[test]
+fn test_distinct_union_and_with_cte() {
+    let tmp = TempDb::new("luna_test_distinct_union_cte");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE a (name, role)").ok);
+    assert!(eng.execute("CREATE TABLE b (name, role)").ok);
+    assert!(eng.execute("INSERT INTO a VALUES ('Ali', 'admin')").ok);
+    assert!(eng.execute("INSERT INTO a VALUES ('Veli', 'admin')").ok);
+    assert!(eng.execute("INSERT INTO a VALUES ('Ayse', 'user')").ok);
+    assert!(eng.execute("INSERT INTO b VALUES ('Ali', 'admin')").ok);
+    assert!(eng.execute("INSERT INTO b VALUES ('Can', 'user')").ok);
+
+    let dist = eng.execute("SELECT DISTINCT role FROM a");
+    assert!(dist.ok, "DISTINCT failed: {}", dist.message);
+    assert_eq!(dist.rows.len(), 2);
+
+    let u = eng.execute("SELECT name FROM a UNION SELECT name FROM b");
+    assert!(u.ok, "UNION failed: {}", u.message);
+    assert_eq!(u.rows.len(), 4);
+
+    let ua = eng.execute("SELECT name FROM a UNION ALL SELECT name FROM b");
+    assert!(ua.ok, "UNION ALL failed: {}", ua.message);
+    assert_eq!(ua.rows.len(), 5);
+
+    let cte = eng.execute("WITH admins AS (SELECT name FROM a WHERE role = 'admin') SELECT * FROM admins");
+    assert!(cte.ok, "WITH CTE failed: {}", cte.message);
+    assert_eq!(cte.rows.len(), 2);
+}

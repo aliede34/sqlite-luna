@@ -94,3 +94,19 @@ func (c *Client) FulltextSearch(table, query string, topK int) (string, error) {
 func (c *Client) Explain(sql string) (string, error) {
 	return c.Query("EXPLAIN " + sql)
 }
+
+func (c *Client) Batch(sql string) (string, error) {
+	return c.request("POST", "/api/batch", sql)
+}
+
+func (c *Client) Cluster() (string, error) {
+	return c.request("GET", "/api/cluster", "")
+}
+
+func (c *Client) Perf() (string, error) {
+	return c.request("GET", "/api/perf", "")
+}
+
+func (c *Client) Databases() (string, error) {
+	return c.request("GET", "/api/databases", "")
+}
