@@ -968,3 +968,23 @@ fn test_alter_table_rename_and_drop_column() {
     assert_eq!(sel2.columns, vec!["id", "a", "beta"]);
     assert_eq!(sel2.rows[0], vec!["1", "1", "2"]);
 }
+
+#[test]
+fn test_batch_persists_successful_prefix_on_later_error() {
+    let tmp = TempDb::new("luna_test_batch_prefix_persist");
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+        assert!(eng.execute("CREATE TABLE items (name)").ok);
+        let res = eng.execute_batch(
+            "INSERT INTO items VALUES ('ok_row');\nINSERT INTO nonexistent_table VALUES ('boom');",
+        );
+        assert!(!res.ok, "expected second statement to fail");
+        assert_eq!(eng.execute("SELECT COUNT(*) FROM items").rows[0][0], "1");
+    }
+    let eng2 = LunaEngine::open(&tmp.db).expect("reopen failed");
+    assert_eq!(
+        eng2.execute("SELECT COUNT(*) FROM items").rows[0][0],
+        "1",
+        "successful batch prefix must be persisted to WAL across reopen"
+    );
+}

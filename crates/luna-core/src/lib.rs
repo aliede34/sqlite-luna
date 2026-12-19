@@ -2021,24 +2021,45 @@ impl LunaEngine {
         Ok(())
     }
 
-    fn maybe_sync_wal(&self, file: &File) {
+    fn maybe_sync_wal(&self, file: &File) -> Result<(), String> {
         let group_commit_ms = std::env::var("LUNA_GROUP_COMMIT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u128>().ok())
             .unwrap_or(0);
         if group_commit_ms == 0 {
-            let _ = file.sync_data();
-            return;
+            file.sync_data()
+                .map_err(|e| format!("WAL sync error: {}", e))?;
+            return Ok(());
         }
         let mut last = self.last_wal_sync.lock().unwrap_or_else(|e| e.into_inner());
-        let should_sync = match *last {
+        let elapsed_ms = last.map(|prev| prev.elapsed().as_millis());
+        let should_sync = match elapsed_ms {
             None => true,
-            Some(prev) => prev.elapsed().as_millis() >= group_commit_ms,
+            Some(ms) => ms >= group_commit_ms,
         };
         if should_sync {
-            let _ = file.sync_data();
+            file.sync_data()
+                .map_err(|e| format!("WAL sync error: {}", e))?;
             *last = Some(Instant::now());
+        } else {
+            let remaining = group_commit_ms.saturating_sub(elapsed_ms.unwrap_or(0)).max(1);
+            let wal_path = self.wal_path.clone();
+            let wal_lock = self.wal_lock.clone();
+            let last_sync = self.last_wal_sync.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(remaining as u64));
+                if let Ok(_guard) = wal_lock.lock() {
+                    if let Ok(f) = OpenOptions::new().write(true).open(&wal_path) {
+                        if f.sync_data().is_ok() {
+                            if let Ok(mut l) = last_sync.lock() {
+                                *l = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
+            });
         }
+        Ok(())
     }
 
     fn append_wal(&self, sql: &str) -> Result<(), String> {
@@ -2052,7 +2073,7 @@ impl LunaEngine {
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         writeln!(writer, "{}", encoded).map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
-        self.maybe_sync_wal(writer.get_ref());
+        self.maybe_sync_wal(writer.get_ref())?;
         self.wal_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -2070,7 +2091,7 @@ impl LunaEngine {
             writeln!(writer, "{}", encoded).map_err(|e| e.to_string())?;
         }
         writer.flush().map_err(|e| e.to_string())?;
-        self.maybe_sync_wal(writer.get_ref());
+        self.maybe_sync_wal(writer.get_ref())?;
         self.wal_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -2198,6 +2219,14 @@ impl LunaEngine {
                 }
             } else {
                 last_res = r;
+                if !wal_stmts.is_empty() {
+                    if let Err(wal_err) = self.append_wal_batch(&wal_stmts) {
+                        last_res.message =
+                            format!("{} (WAL prefix persist error: {})", last_res.message, wal_err);
+                    } else {
+                        self.record_mvcc_version();
+                    }
+                }
                 last_res.elapsed_us = start.elapsed().as_micros();
                 self.record_history(sql_batch, &last_res);
                 return last_res;
@@ -2206,7 +2235,18 @@ impl LunaEngine {
         }
 
         if !wal_stmts.is_empty() {
-            let _ = self.append_wal_batch(&wal_stmts);
+            if let Err(wal_err) = self.append_wal_batch(&wal_stmts) {
+                let err_res = QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Batch WAL persist error: {}", wal_err),
+                };
+                self.record_history(sql_batch, &err_res);
+                return err_res;
+            }
             self.record_mvcc_version();
         }
 
@@ -3392,7 +3432,7 @@ impl LunaEngine {
 
         if upper == "COMMIT" {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
-            let (wal_stmts, has_writes) = {
+            let (wal_stmts, has_writes, snap) = {
                 let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
                 if !tx.active {
                     return QueryResult {
@@ -3406,19 +3446,32 @@ impl LunaEngine {
                 }
                 let stmts = std::mem::take(&mut tx.wal_buffer);
                 let hw = tx.has_writes;
-                tx.snapshot = None;
+                let snap = tx.snapshot.take();
                 tx.active = false;
                 tx.has_writes = false;
-                (stmts, hw)
+                (stmts, hw, snap)
             };
             if let Err(e) = self.append_wal_batch(&wal_stmts) {
+                if let Some(s) = snap {
+                    *self.tables.write().unwrap_or_else(|e| e.into_inner()) = s.tables;
+                    *self.views.write().unwrap_or_else(|e| e.into_inner()) = s.views;
+                    *self
+                        .secondary_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = s.secondary_indexes;
+                    *self
+                        .vector_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = s.vector_indexes;
+                    *self.fts_indexes.write().unwrap_or_else(|e| e.into_inner()) = s.fts_indexes;
+                }
                 return QueryResult {
                     ok: false,
                     engine_core: "OLTP-Core",
                     elapsed_us: start.elapsed().as_micros(),
                     columns: vec![],
                     rows: vec![],
-                    message: format!("COMMIT WAL error: {}", e),
+                    message: format!("COMMIT WAL error (rolled back): {}", e),
                 };
             }
             if has_writes {
@@ -3865,12 +3918,26 @@ impl LunaEngine {
                 (count, written_pages)
             };
             let tmp_path = PathBuf::from(format!("{}.tmp", self.wal_path.display()));
-            if let Ok(mut f) = open_secure_file(&tmp_path, false, true) {
-                let _ = f.write_all(buf.as_bytes());
-                let _ = f.sync_data();
-                let _ = std::fs::rename(&tmp_path, &self.wal_path);
+            let io_res: Result<(), String> = (|| {
+                let mut f = open_secure_file(&tmp_path, false, true)?;
+                f.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+                f.sync_data().map_err(|e| e.to_string())?;
+                drop(f);
+                std::fs::rename(&tmp_path, &self.wal_path).map_err(|e| e.to_string())?;
                 set_secure_permissions(&self.wal_path);
                 self.wal_writes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })();
+            if let Err(e) = io_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Compact WAL I/O error: {}", e),
+                };
             }
             return QueryResult {
                 ok: true,
@@ -3944,8 +4011,19 @@ impl LunaEngine {
                 .sum();
             match open_secure_file(Path::new(target), false, true) {
                 Ok(mut f) => {
-                    let _ = f.write_all(buf.as_bytes());
-                    let _ = f.sync_data();
+                    if let Err(e) = f
+                        .write_all(buf.as_bytes())
+                        .and_then(|_| f.sync_data())
+                    {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLAP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!("Backup I/O failed: {}", e),
+                        };
+                    }
                     return QueryResult {
                         ok: true,
                         engine_core: "OLAP-Core",
