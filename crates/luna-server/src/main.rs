@@ -1,11 +1,11 @@
 use luna_core::{LunaEngine, QueryResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static WAF_BLOCKED: AtomicU64 = AtomicU64::new(0);
 static REPLICATION_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -14,6 +14,180 @@ static START_TIME: OnceLock<Instant> = OnceLock::new();
 
 fn uptime_seconds() -> u64 {
     START_TIME.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CdcEvent {
+    id: u64,
+    timestamp_ms: u64,
+    op: String,
+    table: String,
+    sql: String,
+    message: String,
+}
+
+impl CdcEvent {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"id\":{},\"timestamp_ms\":{},\"op\":\"{}\",\"table\":\"{}\",\"sql\":\"{}\",\"message\":\"{}\"}}",
+            self.id,
+            self.timestamp_ms,
+            json_escape(&self.op),
+            json_escape(&self.table),
+            json_escape(&self.sql),
+            json_escape(&self.message),
+        )
+    }
+
+    fn to_sse(&self) -> String {
+        format!("id: {}\nevent: cdc\ndata: {}\n\n", self.id, self.to_json())
+    }
+}
+
+struct CdcState {
+    next_id: u64,
+    events: VecDeque<CdcEvent>,
+}
+
+struct CdcBroadcaster {
+    capacity: usize,
+    state: Mutex<CdcState>,
+    notify: Condvar,
+}
+
+impl CdcBroadcaster {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            state: Mutex::new(CdcState {
+                next_id: 1,
+                events: VecDeque::with_capacity(capacity),
+            }),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, op: &str, table: &str, sql: &str, message: &str) -> CdcEvent {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.saturating_add(1);
+        let ev = CdcEvent {
+            id,
+            timestamp_ms: ts,
+            op: op.to_string(),
+            table: table.to_string(),
+            sql: sql.to_string(),
+            message: message.to_string(),
+        };
+        if guard.events.len() >= self.capacity {
+            guard.events.pop_front();
+        }
+        guard.events.push_back(ev.clone());
+        self.notify.notify_all();
+        ev
+    }
+
+    fn publish_sql(&self, sql: &str, message: &str) -> usize {
+        let ops = extract_cdc_ops(sql);
+        let count = ops.len();
+        for (op, table, stmt) in ops {
+            self.publish(&op, &table, &stmt, message);
+        }
+        count
+    }
+
+    fn events_since(&self, last_id: u64) -> Vec<CdcEvent> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .events
+            .iter()
+            .filter(|e| e.id > last_id)
+            .cloned()
+            .collect()
+    }
+
+    fn wait_for_events(&self, last_id: u64, timeout: Duration) -> Vec<CdcEvent> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .notify
+            .wait_timeout_while(guard, timeout, |st| {
+                !st.events.back().map(|e| e.id > last_id).unwrap_or(false)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .events
+            .iter()
+            .filter(|e| e.id > last_id)
+            .cloned()
+            .collect()
+    }
+}
+
+fn clean_sql_ident(raw: &str) -> String {
+    let base = raw.split('(').next().unwrap_or(raw);
+    base.trim()
+        .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']' || c == ';')
+        .to_string()
+}
+
+fn extract_cdc_ops(sql: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for raw_stmt in sql.split(';') {
+        let stmt = raw_stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = stmt.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let first = tokens[0].to_ascii_uppercase();
+        match first.as_str() {
+            "INSERT" | "REPLACE" => {
+                // INSERT [OR <action>] INTO <table> ...
+                if let Some(into_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("INTO")) {
+                    if let Some(tbl_tok) = tokens.get(into_pos + 1) {
+                        let table = clean_sql_ident(tbl_tok);
+                        if !table.is_empty() {
+                            out.push(("INSERT".to_string(), table, stmt.to_string()));
+                        }
+                    }
+                }
+            }
+            "UPDATE" => {
+                // UPDATE [OR <action>] <table> SET ...
+                let tbl_idx = if tokens.get(1).map(|t| t.eq_ignore_ascii_case("OR")).unwrap_or(false) {
+                    3
+                } else {
+                    1
+                };
+                if let Some(tbl_tok) = tokens.get(tbl_idx) {
+                    let table = clean_sql_ident(tbl_tok);
+                    if !table.is_empty() {
+                        out.push(("UPDATE".to_string(), table, stmt.to_string()));
+                    }
+                }
+            }
+            "DELETE" => {
+                // DELETE FROM <table> ...
+                if let Some(from_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("FROM")) {
+                    if let Some(tbl_tok) = tokens.get(from_pos + 1) {
+                        let table = clean_sql_ident(tbl_tok);
+                        if !table.is_empty() {
+                            out.push(("DELETE".to_string(), table, stmt.to_string()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -416,6 +590,7 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="cluster" onclick="switchTab('cluster')"><i class="bi bi-hdd-stack me-1"></i>Küme &amp; Pager</button></li>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="perf" onclick="switchTab('perf')"><i class="bi bi-speedometer2 me-1"></i>Performans</button></li>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="schema" onclick="switchTab('schema')"><i class="bi bi-bounding-box me-1"></i>Şema &amp; ER</button></li>
+          <li class="nav-item"><button class="nav-link text-nowrap" data-tab="stream" onclick="switchTab('stream')"><i class="bi bi-broadcast me-1"></i>Canlı Akış</button></li>
         </ul>
       </div>
 
@@ -561,6 +736,46 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
 
         <!-- IMPORT / BATCH PROCESSING -->
         <section id="pane-import" class="d-none">
+          <div class="card shadow-sm mb-3" id="import-wizard-card">
+            <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+              <span class="fw-semibold"><i class="bi bi-magic me-1"></i>CSV / JSON Import Wizard</span>
+              <span class="badge text-bg-info mono" id="wizard-summary-badge">hazır</span>
+            </div>
+            <div class="card-body">
+              <div class="row g-2 mb-2 align-items-end">
+                <div class="col-md-5">
+                  <label class="form-label small fw-semibold mb-1" for="wizard-file">.csv veya .json dosyası yükleyin</label>
+                  <input type="file" id="wizard-file" accept=".csv,.json,.txt" class="form-control form-control-sm">
+                </div>
+                <div class="col-md-4">
+                  <label class="form-label small fw-semibold mb-1" for="wizard-table">Hedef Tablo Adı</label>
+                  <input type="text" id="wizard-table" class="form-control form-control-sm mono" value="imported_data" placeholder="imported_data">
+                </div>
+                <div class="col-md-3">
+                  <label class="form-label small fw-semibold mb-1" for="wizard-format">Format</label>
+                  <select id="wizard-format" class="form-select form-select-sm mono">
+                    <option value="auto" selected>Otomatik (CSV / JSON)</option>
+                    <option value="csv">CSV</option>
+                    <option value="json">JSON Dizisi</option>
+                  </select>
+                </div>
+              </div>
+              <textarea id="wizard-input" class="form-control mono sql-editor mb-2" rows="5" placeholder="name,age,role&#10;Ali,30,Admin&#10;Veli,25,User&#10;&#10;veya JSON dizisi: [{&quot;name&quot;:&quot;Ali&quot;,&quot;age&quot;:30}]"></textarea>
+              <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                <button type="button" class="btn btn-sm btn-outline-primary" data-action="wizard-preview"><i class="bi bi-eye me-1"></i>Önizle (İlk 5 Satır)</button>
+                <button type="button" class="btn btn-sm btn-success" data-action="wizard-import" id="wizard-import-btn"><i class="bi bi-database-add me-1"></i>Tablo Oluştur &amp; İçe Aktar (/api/batch)</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary" data-action="wizard-clear"><i class="bi bi-x-circle me-1"></i>Temizle</button>
+                <span class="small text-body-secondary mono" id="wizard-status"></span>
+              </div>
+              <div id="wizard-preview-wrap" class="d-none">
+                <div class="small text-body-secondary mb-1" id="wizard-cols-info"></div>
+                <div class="table-responsive border rounded">
+                  <table class="table table-sm table-striped table-hover mb-0 mono small" id="wizard-preview-table"></table>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="card shadow-sm">
             <div class="card-header d-flex justify-content-between align-items-center">
               <span class="fw-semibold"><i class="bi bi-layers me-1"></i>Batch Processing &amp; SQL İçe Aktar</span>
@@ -1505,6 +1720,200 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       await refreshAll();
     }
 
+    function sanitizeSqlIdent(name, fallback, prefix) {
+      let s = String(name === null || name === undefined ? '' : name)
+        .trim()
+        .replace(/[^a-zA-Z0-9_]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .toLowerCase();
+      if (!s) s = fallback || 'col';
+      if (/^[0-9]/.test(s)) s = (prefix || 'c_') + s;
+      return s;
+    }
+
+    function dedupeSqlIdents(rawNames) {
+      const seen = Object.create(null);
+      return rawNames.map((raw, idx) => {
+        const base = sanitizeSqlIdent(raw, `col_${idx + 1}`, 'c_');
+        if (!seen[base]) {
+          seen[base] = 1;
+          return base;
+        }
+        let n = seen[base] + 1;
+        while (seen[`${base}_${n}`]) n++;
+        seen[base] = n;
+        const unique = `${base}_${n}`;
+        seen[unique] = 1;
+        return unique;
+      });
+    }
+
+    function sqlLiteral(val) {
+      if (val === null || val === undefined) return 'NULL';
+      if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
+      if (typeof val === 'boolean') return val ? '1' : '0';
+      const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
+      return "'" + str.replace(/'/g, "''") + "'";
+    }
+
+    function parseCsvText(text) {
+      const rows = [];
+      let row = [];
+      let field = '';
+      let inQuotes = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inQuotes) {
+          if (ch === '"') {
+            if (text[i + 1] === '"') { field += '"'; i++; }
+            else inQuotes = false;
+          } else {
+            field += ch;
+          }
+        } else if (ch === '"') {
+          inQuotes = true;
+        } else if (ch === ',') {
+          row.push(field);
+          field = '';
+        } else if (ch === '\r' || ch === '\n') {
+          if (ch === '\r' && text[i + 1] === '\n') i++;
+          row.push(field);
+          field = '';
+          if (row.some(cell => cell.trim() !== '')) rows.push(row);
+          row = [];
+        } else {
+          field += ch;
+        }
+      }
+      if (field.length > 0 || row.length > 0) {
+        row.push(field);
+        if (row.some(cell => cell.trim() !== '')) rows.push(row);
+      }
+      return rows;
+    }
+
+    function parseWizardData() {
+      const raw = (document.getElementById('wizard-input').value || '').trim();
+      if (!raw) throw new Error('Lütfen CSV veya JSON verisi girin.');
+      const fmtSel = document.getElementById('wizard-format').value || 'auto';
+      const format = fmtSel === 'auto' ? (raw.startsWith('[') ? 'json' : 'csv') : fmtSel;
+      const tableInput = document.getElementById('wizard-table').value || 'imported_data';
+      const tableName = sanitizeSqlIdent(tableInput, 'imported_data', 't_');
+
+      if (format === 'json') {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed) || parsed.length === 0) {
+          throw new Error('JSON verisi boş olmayan bir dizi (array) olmalıdır.');
+        }
+        const rawKeys = [];
+        const keySet = new Set();
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            for (const k of Object.keys(item)) {
+              if (!keySet.has(k)) { keySet.add(k); rawKeys.push(k); }
+            }
+          }
+        }
+        if (!rawKeys.length) throw new Error('JSON dizisi nesne (object) öğeleri içermelidir.');
+        const columns = dedupeSqlIdents(rawKeys);
+        const rows = parsed
+          .filter(item => item && typeof item === 'object' && !Array.isArray(item))
+          .map(item => rawKeys.map(k => (Object.prototype.hasOwnProperty.call(item, k) ? item[k] : null)));
+        return { format: 'json', tableName, columns, rows };
+      }
+
+      const matrix = parseCsvText(raw);
+      if (matrix.length < 2) {
+        throw new Error('CSV en az 1 başlık satırı ve 1 veri satırı içermelidir.');
+      }
+      const columns = dedupeSqlIdents(matrix[0]);
+      const rows = matrix.slice(1).map(r => columns.map((_, idx) => (idx < r.length ? r[idx] : null)));
+      return { format: 'csv', tableName, columns, rows };
+    }
+
+    function loadWizardFile(input) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      const baseName = file.name.replace(/\.[^.]+$/, '');
+      const tblEl = document.getElementById('wizard-table');
+      if (baseName) tblEl.value = sanitizeSqlIdent(baseName, 'imported_data', 't_');
+      const fmtEl = document.getElementById('wizard-format');
+      if (/\.json$/i.test(file.name)) fmtEl.value = 'json';
+      else if (/\.csv$/i.test(file.name)) fmtEl.value = 'csv';
+      const reader = new FileReader();
+      reader.onload = e => {
+        document.getElementById('wizard-input').value = e.target.result || '';
+        previewImportWizard();
+      };
+      reader.readAsText(file);
+    }
+
+    function previewImportWizard() {
+      const status = document.getElementById('wizard-status');
+      const badge = document.getElementById('wizard-summary-badge');
+      const wrap = document.getElementById('wizard-preview-wrap');
+      const info = document.getElementById('wizard-cols-info');
+      const table = document.getElementById('wizard-preview-table');
+      try {
+        const parsed = parseWizardData();
+        const previewRows = parsed.rows.slice(0, 5);
+        badge.textContent = `${parsed.format.toUpperCase()} • ${parsed.rows.length} satır • ${parsed.columns.length} sütun`;
+        status.textContent = `Tablo: ${parsed.tableName}`;
+        info.innerHTML = `Hedef tablo: <code class="fw-semibold">${esc(parsed.tableName)}</code> • Sütunlar: ${parsed.columns.map(c => `<span class="badge text-bg-secondary me-1">${esc(c)}</span>`).join('')} • İlk ${previewRows.length} / ${parsed.rows.length} satır`;
+        const thead = `<thead><tr>${parsed.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>`;
+        const tbody = `<tbody>${previewRows.map(r => `<tr>${r.map(v => `<td>${v === null || v === undefined ? '<span class="text-body-secondary">NULL</span>' : esc(typeof v === 'object' ? JSON.stringify(v) : String(v))}</td>`).join('')}</tr>`).join('')}</tbody>`;
+        table.innerHTML = thead + tbody;
+        wrap.classList.remove('d-none');
+        return parsed;
+      } catch (err) {
+        wrap.classList.add('d-none');
+        badge.textContent = 'hata';
+        status.textContent = err.message || String(err);
+        showToast(false, err.message || 'Veri ayrıştırılamadı.');
+        return null;
+      }
+    }
+
+    function clearImportWizard() {
+      document.getElementById('wizard-file').value = '';
+      document.getElementById('wizard-input').value = '';
+      document.getElementById('wizard-table').value = 'imported_data';
+      document.getElementById('wizard-format').value = 'auto';
+      document.getElementById('wizard-preview-wrap').classList.add('d-none');
+      document.getElementById('wizard-preview-table').innerHTML = '';
+      document.getElementById('wizard-status').textContent = '';
+      document.getElementById('wizard-summary-badge').textContent = 'hazır';
+    }
+
+    async function runImportWizard() {
+      const parsed = previewImportWizard();
+      if (!parsed) return;
+      const status = document.getElementById('wizard-status');
+      const badge = document.getElementById('wizard-summary-badge');
+      const chunkSize = parseInt(document.getElementById('batch-chunk-size').value || '500', 10);
+      const colList = parsed.columns.join(', ');
+      const stmts = [`CREATE TABLE ${parsed.tableName} (${colList});`];
+      for (const row of parsed.rows) {
+        const vals = row.map(sqlLiteral).join(', ');
+        stmts.push(`INSERT INTO ${parsed.tableName} (${colList}) VALUES (${vals});`);
+      }
+      const t0 = performance.now();
+      let done = 0, failed = 0;
+      for (let i = 0; i < stmts.length; i += chunkSize) {
+        const chunk = stmts.slice(i, i + chunkSize).join('\n');
+        const r = await fetch('/api/batch', { method: 'POST', body: chunk });
+        const d = await r.json();
+        done += Math.min(chunkSize, stmts.length - i);
+        if (!d.ok) failed++;
+        const sec = Math.max((performance.now() - t0) / 1000, 0.001);
+        status.textContent = `${done}/${stmts.length} komut • ${sec.toFixed(2)}s`;
+      }
+      badge.textContent = failed === 0 ? `tamamlandı (${parsed.rows.length} satır)` : `hata (${failed} batch)`;
+      showToast(failed === 0, `${parsed.tableName} tablosuna ${parsed.rows.length} satır aktarıldı (${failed} hatalı batch).`);
+      await refreshAll();
+      if (failed === 0) selectTable(parsed.tableName);
+    }
+
     async function explainSelectedTable() {
       if (!selectedTable) return;
       const orderClause = sortCol ? ` ORDER BY ${sortCol} ${sortDir}` : '';
@@ -1925,8 +2334,19 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       } else if (act === 'load-history') {
         const h = historyItems[Number(target.dataset.idx)];
         if (h !== undefined) document.getElementById('sql-input').value = h;
+      } else if (act === 'wizard-preview') {
+        previewImportWizard();
+      } else if (act === 'wizard-import') {
+        runImportWizard();
+      } else if (act === 'wizard-clear') {
+        clearImportWizard();
       }
     });
+
+    const wizardFileEl = document.getElementById('wizard-file');
+    if (wizardFileEl) {
+      wizardFileEl.addEventListener('change', e => loadWizardFile(e.target));
+    }
 
     initTheme();
     loadSettingsFromDb();
@@ -3301,6 +3721,31 @@ mod tests {
         assert!(!WEB_HTML.contains("onclick=\"toggleSort("));
         assert!(!WEB_HTML.contains("onclick=\"deleteRow("));
         assert!(!WEB_HTML.contains("onclick='document.getElementById(\"sql-input\")"));
+    }
+
+    #[test]
+    fn test_web_studio_import_wizard_html_and_xss_safety() {
+        assert!(WEB_HTML.contains("id=\"import-wizard-card\""));
+        assert!(WEB_HTML.contains("id=\"wizard-file\""));
+        assert!(WEB_HTML.contains("id=\"wizard-table\""));
+        assert!(WEB_HTML.contains("id=\"wizard-format\""));
+        assert!(WEB_HTML.contains("id=\"wizard-input\""));
+        assert!(WEB_HTML.contains("id=\"wizard-preview-table\""));
+        assert!(WEB_HTML.contains("data-action=\"wizard-preview\""));
+        assert!(WEB_HTML.contains("data-action=\"wizard-import\""));
+        assert!(WEB_HTML.contains("data-action=\"wizard-clear\""));
+        assert!(WEB_HTML.contains("function sanitizeSqlIdent("));
+        assert!(WEB_HTML.contains("function parseCsvText("));
+        assert!(WEB_HTML.contains("function parseWizardData("));
+        assert!(WEB_HTML.contains("function previewImportWizard("));
+        assert!(WEB_HTML.contains("async function runImportWizard("));
+        assert!(WEB_HTML.contains("parsed.rows.slice(0, 5)"));
+        assert!(WEB_HTML.contains("CREATE TABLE ${parsed.tableName}"));
+        assert!(WEB_HTML.contains("INSERT INTO ${parsed.tableName}"));
+        // Ensure no inline onclick handlers were introduced for the wizard
+        assert!(!WEB_HTML.contains("onclick=\"previewImportWizard("));
+        assert!(!WEB_HTML.contains("onclick=\"runImportWizard("));
+        assert!(!WEB_HTML.contains("onclick=\"clearImportWizard("));
     }
 
     #[test]
