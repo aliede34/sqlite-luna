@@ -3,20 +3,34 @@ using System.Globalization;
 using System.Linq;
 using System.Net.Http;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace SqliteLuna
 {
-    public class LunaClient
+    public class LunaClient : IDisposable
     {
+        private static readonly Regex TableIdentRegex = new Regex("^[A-Za-z_][A-Za-z0-9_]{0,127}$", RegexOptions.Compiled);
         private readonly string _baseUrl;
         private readonly string? _apiKey;
-        private readonly HttpClient _http = new HttpClient();
+        private readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
 
         public LunaClient(string baseUrl = "http://127.0.0.1:7432", string? apiKey = null)
         {
             _baseUrl = baseUrl.TrimEnd('/');
             _apiKey = apiKey;
+        }
+
+        public void Dispose()
+        {
+            _http.Dispose();
+        }
+
+        private static string ValidateTable(string table)
+        {
+            if (string.IsNullOrEmpty(table) || !TableIdentRegex.IsMatch(table))
+                throw new ArgumentException($"Invalid table identifier: {table}", nameof(table));
+            return table;
         }
 
         private async Task<string> RequestAsync(HttpMethod method, string path, string? body = null)
@@ -51,14 +65,22 @@ namespace SqliteLuna
 
         public Task<string> VectorSearchAsync(string table, double[] vector, int topK = 5)
         {
-            var vecStr = "[" + string.Join(", ", vector.Select(v => v.ToString(CultureInfo.InvariantCulture))) + "]";
-            return QueryAsync($"VECTOR_SEARCH({table}, '{vecStr}', {topK})");
+            var safeTable = ValidateTable(table);
+            var k = topK > 0 ? topK : 5;
+            var vecStr = "[" + string.Join(", ", vector.Select(v =>
+            {
+                if (!double.IsFinite(v)) throw new ArgumentException($"Invalid vector element: {v}", nameof(vector));
+                return v.ToString(CultureInfo.InvariantCulture);
+            })) + "]";
+            return QueryAsync($"VECTOR_SEARCH({safeTable}, '{vecStr}', {k})");
         }
 
         public Task<string> FulltextSearchAsync(string table, string query, int topK = 5)
         {
+            var safeTable = ValidateTable(table);
+            var k = topK > 0 ? topK : 5;
             var safeQuery = query.Replace("'", "''");
-            return QueryAsync($"FULLTEXT_SEARCH({table}, '{safeQuery}', {topK})");
+            return QueryAsync($"FULLTEXT_SEARCH({safeTable}, '{safeQuery}', {k})");
         }
 
         public Task<string> ExplainAsync(string sql)

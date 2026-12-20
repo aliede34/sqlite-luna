@@ -48,7 +48,9 @@ fn print_help() {
     println!("sqlite-luna-client Komutları:");
     println!("  .help                   Bu yardım menüsünü gösterir");
     println!("  .tables                 Tabloları listeler (SHOW TABLES;)");
-    println!("  .stats                  Tablolar, MVCC önbellek ve Pager istatistiklerini gösterir");
+    println!(
+        "  .stats                  Tablolar, MVCC önbellek ve Pager istatistiklerini gösterir"
+    );
     println!("  .cache                  MVCC sorgu önbelleği istatistiklerini gösterir (SHOW CACHE STATS;)");
     println!("  .pager                  4 KB binary pager / buffer pool istatistiklerini gösterir");
     println!("  .versions               MVCC sürüm geçmişini gösterir (SHOW VERSIONS;)");
@@ -61,7 +63,9 @@ fn print_help() {
     println!("  CREATE TABLE users (name TEXT NOT NULL, role TEXT, score INT);");
     println!("  INSERT INTO users VALUES ('Ali', 'Admin', 98);");
     println!("  SELECT UPPER(name) AS ad, CASE WHEN score >= 90 THEN 'A' ELSE 'B' END AS notu FROM users;");
-    println!("  WITH top_users AS (SELECT * FROM users WHERE score >= 80) SELECT * FROM top_users;");
+    println!(
+        "  WITH top_users AS (SELECT * FROM users WHERE score >= 80) SELECT * FROM top_users;"
+    );
     println!("  PREPARE by_role AS SELECT * FROM users WHERE role = ?;");
     println!("  EXECUTE by_role('Admin');");
     println!("  SHOW CACHE STATS;  |  CLEAR CACHE;  |  VERIFY PAGER;");
@@ -355,7 +359,9 @@ fn send_sql(
     true
 }
 
-fn parse_args(args: &[String]) -> Result<(String, Option<String>, Option<String>, OutputMode), String> {
+fn parse_args(
+    args: &[String],
+) -> Result<(String, Option<String>, Option<String>, OutputMode), String> {
     let mut positional = Vec::new();
     let mut key = None;
     let mut mode = OutputMode::Table;
@@ -379,8 +385,8 @@ fn parse_args(args: &[String]) -> Result<(String, Option<String>, Option<String>
                 .ok_or_else(|| format!("Geçersiz --mode değeri: {}", args[i + 1]))?;
             i += 2;
         } else if let Some(val) = arg.strip_prefix("--mode=") {
-            mode = OutputMode::parse(val)
-                .ok_or_else(|| format!("Geçersiz --mode değeri: {}", val))?;
+            mode =
+                OutputMode::parse(val).ok_or_else(|| format!("Geçersiz --mode değeri: {}", val))?;
             i += 1;
         } else {
             positional.push(arg.clone());
@@ -520,7 +526,11 @@ fn main() {
                 if arg.is_empty() {
                     println!(
                         "Süre gösterimi: {}",
-                        if state.timing_on { "açık (on)" } else { "kapalı (off)" }
+                        if state.timing_on {
+                            "açık (on)"
+                        } else {
+                            "kapalı (off)"
+                        }
                     );
                 } else if arg.eq_ignore_ascii_case("on") {
                     state.timing_on = true;
@@ -611,7 +621,11 @@ mod tests {
     fn test_format_csv_and_export_file() {
         let cols = vec!["id".to_string(), "name".to_string(), "bio".to_string()];
         let rows = vec![
-            vec!["1".to_string(), "Ali, Veli".to_string(), "says \"ok\"".to_string()],
+            vec![
+                "1".to_string(),
+                "Ali, Veli".to_string(),
+                "says \"ok\"".to_string(),
+            ],
             vec!["2".to_string(), "Ayşe".to_string(), "plain".to_string()],
         ];
         let csv = format_csv(&cols, &rows);
@@ -620,10 +634,8 @@ mod tests {
             "id,name,bio\n1,\"Ali, Veli\",\"says \"\"ok\"\"\"\n2,Ayşe,plain\n"
         );
 
-        let path = std::env::temp_dir().join(format!(
-            "luna_cli_export_test_{}.csv",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("luna_cli_export_test_{}.csv", std::process::id()));
         let path_str = path.to_string_lossy().to_string();
         let count = export_csv_file(&path_str, &cols, &rows).expect("csv export");
         assert_eq!(count, 2);
@@ -658,4 +670,3 @@ mod tests {
         assert!(parse_args(&bad_args).is_err());
     }
 }
-

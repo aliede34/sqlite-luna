@@ -98,6 +98,17 @@ fn parse_replica_peers(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn is_mutating_sql(sql: &str) -> bool {
     sql.split(';').any(|stmt| {
         let upper = stmt.trim_start().to_ascii_uppercase();
@@ -110,6 +121,10 @@ fn is_mutating_sql(sql: &str) -> bool {
             || upper.starts_with("TRUNCATE")
             || upper.starts_with("REPLACE")
             || upper.starts_with("RESTORE")
+            || upper.starts_with("EXECUTE")
+            || upper.starts_with("BEGIN")
+            || upper.starts_with("COMMIT")
+            || upper.starts_with("ROLLBACK")
     })
 }
 
@@ -261,11 +276,14 @@ fn waf_check(
         ));
     }
 
-    // 3. Per-IP Rate Limiter (max 120 req / 10 sec) with bounded map pruning
+    // 3. Per-IP Rate Limiter (max 120 req / 10 sec) with bounded map pruning & hard cap
     if let Ok(mut map) = rate_map.lock() {
         let now = Instant::now();
         if map.len() > 1000 {
             map.retain(|_, v| now.duration_since(v.1).as_secs() < 10);
+        }
+        if map.len() >= 10_000 && !map.contains_key(ip) {
+            map.clear();
         }
         let entry = map.entry(ip.to_string()).or_insert((0, now));
         if now.duration_since(entry.1).as_secs() >= 10 {
@@ -342,6 +360,9 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       <span class="badge rounded-pill text-bg-secondary" id="cluster-badge"><i class="bi bi-diagram-3 me-1"></i>standalone</span>
       <button class="btn btn-sm btn-outline-secondary" onclick="toggleTheme()" title="Tema Değiştir">
         <i class="bi bi-sun-fill" id="theme-icon"></i>
+      </button>
+      <button class="btn btn-sm btn-outline-warning" onclick="configureApiKey()" title="API Anahtarı (LUNA_API_KEY)">
+        <i class="bi bi-key-fill"></i>
       </button>
       <button class="btn btn-sm btn-outline-secondary" onclick="openSettingsModal()" title="Panel Ayarları">
         <i class="bi bi-gear-fill"></i>
@@ -947,6 +968,29 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       if (perfSamples.length > 200) perfSamples = perfSamples.slice(-200);
       localStorage.setItem('luna_perf_samples', JSON.stringify(perfSamples));
     }
+    const _origFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const key = sessionStorage.getItem('luna_api_key');
+      if (key && url.startsWith('/api/')) {
+        const opts = Object.assign({}, init || {});
+        const hdrs = new Headers(opts.headers || {});
+        if (!hdrs.has('X-API-Key')) hdrs.set('X-API-Key', key);
+        opts.headers = hdrs;
+        return _origFetch(input, opts);
+      }
+      return _origFetch(input, init);
+    };
+    function configureApiKey() {
+      const cur = sessionStorage.getItem('luna_api_key') || '';
+      const next = prompt('LUNA_API_KEY (temizlemek için boş bırakın):', cur);
+      if (next === null) return;
+      if (next.trim()) sessionStorage.setItem('luna_api_key', next.trim());
+      else sessionStorage.removeItem('luna_api_key');
+      showToast(true, next.trim() ? 'API anahtarı oturuma kaydedildi.' : 'API anahtarı temizlendi.');
+      refreshAll();
+    }
+
     async function apiQuery(sql) {
       const r = await fetch('/api/query', { method: 'POST', body: sql });
       const d = await r.json();
@@ -1019,8 +1063,8 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       h += d.columns.map(c => {
         const arrow = (withActions && sortCol === c) ? (sortDir === 'ASC' ? ' ▲' : ' ▼') : '';
         const cls = withActions ? 'sortable-th' : '';
-        const oc = withActions ? `onclick="toggleSort('${esc(c)}')"` : '';
-        return `<th class="${cls}" ${oc}>${esc(c)}${arrow}</th>`;
+        const attrs = withActions ? `data-action="toggle-sort" data-col="${esc(c)}"` : '';
+        return `<th class="${cls}" ${attrs}>${esc(c)}${arrow}</th>`;
       }).join('');
       if (withActions && idIdx >= 0) h += '<th class="text-end" style="width:110px;">İşlem</th>';
       h += '</tr></thead><tbody>';
@@ -1032,8 +1076,8 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
           if (withActions && idIdx >= 0) {
             const rid = row[idIdx];
             rhtml += `<td class="text-end text-nowrap">
-              <button class="btn btn-sm btn-outline-primary py-0 px-1 me-1" title="Düzenle" onclick="openEditRow(${ri})"><i class="bi bi-pencil"></i></button>
-              <button class="btn btn-sm btn-outline-danger py-0 px-1" title="Sil" onclick="deleteRow('${esc(rid)}')"><i class="bi bi-trash"></i></button>
+              <button class="btn btn-sm btn-outline-primary py-0 px-1 me-1" title="Düzenle" data-action="edit-row" data-idx="${ri}"><i class="bi bi-pencil"></i></button>
+              <button class="btn btn-sm btn-outline-danger py-0 px-1" title="Sil" data-action="delete-row" data-id="${esc(rid)}"><i class="bi bi-trash"></i></button>
             </td>`;
           }
           return rhtml + '</tr>';
@@ -1297,7 +1341,7 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
     function renderHistory() {
       const el = document.getElementById('sql-history');
       if (!historyItems.length) { el.innerHTML = '<div class="p-3 text-body-secondary small">Geçmiş boş.</div>'; return; }
-      el.innerHTML = historyItems.map(s => `<div class="list-group-item history-item mono small py-2 d-flex justify-content-between align-items-center" onclick='document.getElementById("sql-input").value=${JSON.stringify(s)}'>
+      el.innerHTML = historyItems.map((s, i) => `<div class="list-group-item history-item mono small py-2 d-flex justify-content-between align-items-center" data-action="load-history" data-idx="${i}">
         <span class="text-truncate me-2">${esc(s)}</span>
         <i class="bi bi-arrow-return-left text-body-secondary"></i>
       </div>`).join('');
@@ -1408,10 +1452,33 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       reader.onload = e => { document.getElementById('import-sql').value = e.target.result || ''; };
       reader.readAsText(file);
     }
+    function splitSqlStatements(sql) {
+      const out = [];
+      let cur = '', inSq = false, inDq = false;
+      for (let i = 0; i < sql.length; i++) {
+        const ch = sql[i];
+        if (ch === "'" && !inDq) {
+          cur += ch;
+          if (inSq && sql[i + 1] === "'") { cur += sql[++i]; }
+          else inSq = !inSq;
+        } else if (ch === '"' && !inSq) {
+          inDq = !inDq;
+          cur += ch;
+        } else if (ch === ';' && !inSq && !inDq) {
+          const t = cur.trim();
+          if (t) out.push(t + ';');
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      if (cur.trim()) out.push(cur.trim() + ';');
+      return out;
+    }
     async function runImport() {
       const sql = document.getElementById('import-sql').value.trim();
       if (!sql) return;
-      const stmts = sql.split(';').map(s => s.trim()).filter(Boolean).map(s => s + ';');
+      const stmts = splitSqlStatements(sql);
       const chunkSize = parseInt(document.getElementById('batch-chunk-size').value || '500', 10);
       const wrap = document.getElementById('batch-progress-wrap');
       const bar = document.getElementById('batch-progress-bar');
@@ -1849,6 +1916,15 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
         if (q) document.getElementById('sql-input').value = q.sql;
       } else if (act === 'delete-saved-query') {
         deleteSavedQuery(Number(target.dataset.idx));
+      } else if (act === 'toggle-sort') {
+        toggleSort(target.dataset.col);
+      } else if (act === 'edit-row') {
+        openEditRow(Number(target.dataset.idx));
+      } else if (act === 'delete-row') {
+        deleteRow(target.dataset.id);
+      } else if (act === 'load-history') {
+        const h = historyItems[Number(target.dataset.idx)];
+        if (h !== undefined) document.getElementById('sql-input').value = h;
       }
     });
 
@@ -1869,6 +1945,7 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
@@ -1922,22 +1999,105 @@ fn should_keep_alive(head_part: &str) -> bool {
     !is_http_1_0
 }
 
+fn get_header_value<'a>(head_part: &'a str, target_name: &str) -> Option<&'a str> {
+    head_part.lines().skip(1).find_map(|l| {
+        let (name, val) = l.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case(target_name) {
+            Some(val.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_content_length_strict(head_part: &str) -> Result<usize, (&'static str, &'static str)> {
+    let mut found: Option<usize> = None;
+    for line in head_part.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            let hn = name.trim();
+            if hn.eq_ignore_ascii_case("transfer-encoding") {
+                return Err((
+                    "501 Not Implemented",
+                    "{\"ok\":false,\"error\":\"Transfer-Encoding is not supported\"}",
+                ));
+            }
+            if hn.eq_ignore_ascii_case("content-length") {
+                let parsed = val.trim().parse::<usize>().map_err(|_| {
+                    (
+                        "400 Bad Request",
+                        "{\"ok\":false,\"error\":\"Invalid Content-Length header\"}",
+                    )
+                })?;
+                if let Some(prev) = found {
+                    if prev != parsed {
+                        return Err((
+                            "400 Bad Request",
+                            "{\"ok\":false,\"error\":\"Conflicting Content-Length headers\"}",
+                        ));
+                    }
+                } else {
+                    found = Some(parsed);
+                }
+            }
+        }
+    }
+    Ok(found.unwrap_or(0))
+}
+
+fn is_origin_allowed(origin: &str, host_header: Option<&str>) -> bool {
+    if let Ok(allowed_env) = std::env::var("LUNA_CORS_ORIGIN") {
+        let trimmed = allowed_env.trim();
+        if !trimmed.is_empty() {
+            if trimmed == "*" {
+                return true;
+            }
+            if trimmed
+                .split(',')
+                .any(|o| o.trim().eq_ignore_ascii_case(origin))
+            {
+                return true;
+            }
+        }
+    }
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let origin_host = rest.split('/').next().unwrap_or("");
+    if let Some(host) = host_header {
+        if origin_host.eq_ignore_ascii_case(host) {
+            return true;
+        }
+    }
+    let host_only = origin_host
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| origin_host.split(':').next().unwrap_or(""));
+    host_only.eq_ignore_ascii_case("localhost") || host_only == "127.0.0.1" || host_only == "::1"
+}
+
+type DbRegistry = Mutex<(String, HashMap<String, Arc<LunaEngine>>)>;
+
 fn handle_http(
     mut stream: TcpStream,
     engine: Arc<LunaEngine>,
+    default_db_path: String,
     rate_map: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     replica_peers: Arc<Vec<String>>,
     workers: usize,
 ) {
     const MAX_BODY_SIZE: usize = 1_048_576;
     const MAX_HEADER_SIZE: usize = 65_536;
+    const SEC_HDRS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n";
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let peer_ip = stream
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "unknown".into());
-    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n";
+    static NEXT_HTTP_SESSION_ID: AtomicU64 = AtomicU64::new(1_000_000_000);
 
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -1957,7 +2117,7 @@ fn handle_http(
                         let body = "{\"ok\":false,\"error\":\"WAF: Payload too large\"}";
                         let resp = format!(
                             "HTTP/1.1 413 Payload Too Large\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            cors,
+                            SEC_HDRS,
                             body.len(),
                             body
                         );
@@ -1971,21 +2131,43 @@ fn handle_http(
         if raw.is_empty() {
             return;
         }
+        let Some(head_end_idx) = header_end else {
+            let body = "{\"ok\":false,\"error\":\"Incomplete HTTP request headers\"}";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                SEC_HDRS,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        };
 
-        let head_end_idx = header_end.unwrap_or(raw.len());
         let head_part = String::from_utf8_lossy(&raw[..head_end_idx]).into_owned();
-        let content_length: usize = head_part
-            .lines()
-            .skip(1)
-            .find_map(|l| {
-                let (name, val) = l.split_once(':')?;
-                if name.trim().eq_ignore_ascii_case("content-length") {
-                    val.trim().parse::<usize>().ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
+        let origin_hdr = get_header_value(&head_part, "origin");
+        let host_hdr = get_header_value(&head_part, "host");
+        let cors = match origin_hdr {
+            Some(orig) if is_origin_allowed(orig, host_hdr) => format!(
+                "{}Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n",
+                SEC_HDRS, orig
+            ),
+            _ => SEC_HDRS.to_string(),
+        };
+
+        let content_length = match parse_content_length_strict(&head_part) {
+            Ok(cl) => cl,
+            Err((err_status, err_body)) => {
+                let resp = format!(
+                    "HTTP/1.1 {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_status,
+                    cors,
+                    err_body.len(),
+                    err_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                return;
+            }
+        };
 
         if content_length > MAX_BODY_SIZE {
             WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
@@ -2000,7 +2182,7 @@ fn handle_http(
             return;
         }
 
-        let body_start = header_end.map(|pos| pos + 4).unwrap_or(raw.len());
+        let body_start = head_end_idx + 4;
         while raw.len().saturating_sub(body_start) < content_length {
             match stream.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
@@ -2013,17 +2195,21 @@ fn handle_http(
             }
         }
 
-        let body_end = if content_length > 0 {
-            (body_start + content_length).min(raw.len())
-        } else {
-            body_start.min(raw.len())
-        };
+        if raw.len().saturating_sub(body_start) < content_length {
+            let body = "{\"ok\":false,\"error\":\"Incomplete HTTP request body\"}";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cors,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+
+        let body_end = body_start + content_length;
         let req = String::from_utf8_lossy(&raw[..body_end]).into_owned();
-        let body_part = if body_start <= body_end {
-            String::from_utf8_lossy(&raw[body_start..body_end]).into_owned()
-        } else {
-            String::new()
-        };
+        let body_part = String::from_utf8_lossy(&raw[body_start..body_end]).into_owned();
         raw.drain(..body_end);
 
         let mut lines = head_part.lines();
@@ -2065,7 +2251,25 @@ fn handle_http(
             continue;
         }
 
-        if path.starts_with("/api/") {
+        // CSRF protection: reject cross-origin mutating requests unless explicitly allowed
+        if method == "POST" {
+            if let Some(orig) = origin_hdr {
+                if !is_origin_allowed(orig, host_hdr) {
+                    WAF_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                    let body = "{\"ok\":false,\"error\":\"Forbidden cross-origin POST request\"}";
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        cors,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    return;
+                }
+            }
+        }
+
+        if path.starts_with("/api/") || path == "/metrics" {
             if let Ok(expected_key) = std::env::var("LUNA_API_KEY") {
                 if !expected_key.is_empty() {
                     let authorized = head_part.lines().skip(1).any(|l| {
@@ -2073,12 +2277,17 @@ fn handle_http(
                             let hn = hname.trim();
                             let hv = hval.trim();
                             if hn.eq_ignore_ascii_case("x-api-key") {
-                                return hv == expected_key;
+                                return constant_time_eq(hv.as_bytes(), expected_key.as_bytes());
                             }
                             if hn.eq_ignore_ascii_case("authorization") {
                                 return hv
                                     .strip_prefix("Bearer ")
-                                    .map(|t| t.trim() == expected_key)
+                                    .map(|t| {
+                                        constant_time_eq(
+                                            t.trim().as_bytes(),
+                                            expected_key.as_bytes(),
+                                        )
+                                    })
                                     .unwrap_or(false);
                             }
                         }
@@ -2099,14 +2308,22 @@ fn handle_http(
             }
         }
 
-        static DB_REGISTRY: std::sync::OnceLock<
-            Mutex<(String, HashMap<String, Arc<LunaEngine>>)>,
-        > = std::sync::OnceLock::new();
+        let db_base_dir = std::path::Path::new(&default_db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        let default_db_name = std::path::Path::new(&default_db_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("luna.db")
+            .to_string();
+
+        static DB_REGISTRY: std::sync::OnceLock<DbRegistry> = std::sync::OnceLock::new();
         let registry = DB_REGISTRY.get_or_init(|| {
             let mut m = HashMap::new();
-            let default_name = "luna.db".to_string();
-            m.insert(default_name.clone(), engine.clone());
-            Mutex::new((default_name, m))
+            m.insert(default_db_name.clone(), engine.clone());
+            Mutex::new((default_db_name.clone(), m))
         });
         let engine = {
             let g = registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -2116,6 +2333,8 @@ fn handle_http(
             let g = registry.lock().unwrap_or_else(|e| e.into_inner());
             g.0.clone()
         };
+        let active_db_full_path = db_base_dir.join(&active_db_name);
+        let http_session_id = NEXT_HTTP_SESSION_ID.fetch_add(1, Ordering::Relaxed);
 
         let (status, ctype, body) = if method == "GET" && path == "/" {
             ("200 OK", "text/html; charset=utf-8", WEB_HTML.to_string())
@@ -2136,13 +2355,11 @@ fn handle_http(
                 ),
             )
         } else if method == "GET" && path == "/api/databases" {
-            let mut names = vec!["luna.db".to_string()];
-            if let Ok(rd) = std::fs::read_dir(".") {
+            let mut names = vec![default_db_name.clone()];
+            if let Ok(rd) = std::fs::read_dir(&db_base_dir) {
                 for entry in rd.flatten() {
                     let fname = entry.file_name().to_string_lossy().to_string();
-                    if fname.ends_with(".db")
-                        && !fname.contains(".tmp")
-                        && !names.contains(&fname)
+                    if fname.ends_with(".db") && !fname.contains(".tmp") && !names.contains(&fname)
                     {
                         names.push(fname);
                     }
@@ -2177,7 +2394,8 @@ fn handle_http(
                 )
             } else {
                 let fname = format!("{}.db", raw_name);
-                match LunaEngine::open(&fname) {
+                let full_path = db_base_dir.join(&fname);
+                match LunaEngine::open(&full_path) {
                     Ok(new_eng) => {
                         let mut g = registry.lock().unwrap_or_else(|e| e.into_inner());
                         g.1.insert(fname.clone(), Arc::new(new_eng));
@@ -2215,9 +2433,10 @@ fn handle_http(
                 )
             } else {
                 let fname = format!("{}.db", raw_name);
+                let full_path = db_base_dir.join(&fname);
                 let mut g = registry.lock().unwrap_or_else(|e| e.into_inner());
                 let open_err = if !g.1.contains_key(&fname) {
-                    match LunaEngine::open(&fname) {
+                    match LunaEngine::open(&full_path) {
                         Ok(new_eng) => {
                             g.1.insert(fname.clone(), Arc::new(new_eng));
                             None
@@ -2258,22 +2477,24 @@ fn handle_http(
                 && raw_name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-            if !valid || fname == "luna.db" {
+            if !valid || fname == default_db_name {
                 (
                     "400 Bad Request",
                     "application/json",
-                    "{\"ok\":false,\"message\":\"Varsayılan luna.db silinemez veya geçersiz ad.\"}".to_string(),
+                    "{\"ok\":false,\"message\":\"Varsayılan veritabanı silinemez veya geçersiz ad.\"}".to_string(),
                 )
             } else {
+                let full_path = db_base_dir.join(&fname);
+                let full_str = full_path.to_string_lossy().to_string();
                 let mut g = registry.lock().unwrap_or_else(|e| e.into_inner());
                 let removed_eng = g.1.remove(&fname);
                 drop(removed_eng);
                 let sidecars = [
-                    fname.clone(),
-                    format!("{}.wal", fname),
-                    format!("{}.lock", fname),
-                    format!("{}.pages", fname),
-                    format!("{}.wal.pages", fname),
+                    full_str.clone(),
+                    format!("{}.wal", full_str),
+                    format!("{}.lock", full_str),
+                    format!("{}.pages", full_str),
+                    format!("{}.wal.pages", full_str),
                 ];
                 let mut delete_errors = Vec::new();
                 for path_str in &sidecars {
@@ -2284,11 +2505,11 @@ fn handle_http(
                     }
                 }
                 if g.0 == fname {
-                    g.0 = "luna.db".to_string();
+                    g.0 = default_db_name.clone();
                 }
                 if !delete_errors.is_empty() {
-                    if std::path::Path::new(&fname).exists() {
-                        if let Ok(reopened) = LunaEngine::open(&fname) {
+                    if full_path.exists() {
+                        if let Ok(reopened) = LunaEngine::open(&full_path) {
                             g.1.insert(fname.clone(), Arc::new(reopened));
                         }
                     }
@@ -2343,14 +2564,17 @@ fn handle_http(
                 ),
             )
         } else if method == "POST" && path == "/api/replicate" {
-            let res = engine.execute_batch(&body_part);
+            let res = engine.execute_batch_in_session(&body_part, http_session_id);
             ("200 OK", "application/json", result_to_json(&res))
         } else if method == "POST" && path == "/api/batch" {
             let stmt_count = body_part
                 .split(';')
                 .filter(|s| !s.trim().is_empty())
                 .count();
-            let res = engine.execute_batch(&body_part);
+            let res = engine.execute_batch_in_session(&body_part, http_session_id);
+            if res.ok {
+                replicate_to_peers(&replica_peers, &body_part);
+            }
             let secs = (res.elapsed_us as f64) / 1_000_000.0;
             let ops_per_sec = if secs > 0.0 {
                 ((stmt_count as f64) / secs).round() as u64
@@ -2371,11 +2595,14 @@ fn handle_http(
                 ),
             )
         } else if method == "GET" && path == "/api/perf" {
-            let db_bytes = std::fs::metadata(&active_db_name).map(|m| m.len()).unwrap_or(0);
-            let pages_bytes = std::fs::metadata(format!("{}.pages", active_db_name))
+            let active_full_str = active_db_full_path.to_string_lossy().to_string();
+            let db_bytes = std::fs::metadata(&active_full_str)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let wal_bytes = std::fs::metadata(format!("{}.wal", active_db_name))
+            let pages_bytes = std::fs::metadata(format!("{}.pages", active_full_str))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let wal_bytes = std::fs::metadata(format!("{}.wal", active_full_str))
                 .map(|m| m.len())
                 .unwrap_or(0);
             let tbls = engine.list_tables();
@@ -2395,8 +2622,12 @@ fn handle_http(
                 ),
             )
         } else if method == "GET" && path == "/api/settings" {
-            let _ = engine.execute("CREATE TABLE _luna_settings (skey, svalue);");
-            let res = engine.execute("SELECT skey, svalue FROM _luna_settings;");
+            let _ = engine.execute_in_session(
+                "CREATE TABLE _luna_settings (skey, svalue);",
+                http_session_id,
+            );
+            let res = engine
+                .execute_in_session("SELECT skey, svalue FROM _luna_settings;", http_session_id);
             let mut pairs = Vec::new();
             for row in res.rows {
                 if row.len() >= 2 && !row[0].is_empty() {
@@ -2413,7 +2644,10 @@ fn handle_http(
                 format!("{{\"ok\":true,\"settings\":{{{}}}}}", pairs.join(",")),
             )
         } else if method == "POST" && path == "/api/settings" {
-            let _ = engine.execute("CREATE TABLE _luna_settings (skey, svalue);");
+            let _ = engine.execute_in_session(
+                "CREATE TABLE _luna_settings (skey, svalue);",
+                http_session_id,
+            );
             let mut saved = 0usize;
             for line in body_part.lines() {
                 if let Some((k, v)) = line.split_once('=') {
@@ -2426,14 +2660,17 @@ fn handle_http(
                             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                     {
                         let esc_val = val.replace('\'', "''");
-                        let _ = engine.execute(&format!(
-                            "DELETE FROM _luna_settings WHERE skey = '{}';",
-                            key
-                        ));
-                        let _ = engine.execute(&format!(
-                            "INSERT INTO _luna_settings VALUES ('{}', '{}');",
-                            key, esc_val
-                        ));
+                        let _ = engine.execute_in_session(
+                            &format!("DELETE FROM _luna_settings WHERE skey = '{}';", key),
+                            http_session_id,
+                        );
+                        let _ = engine.execute_in_session(
+                            &format!(
+                                "INSERT INTO _luna_settings VALUES ('{}', '{}');",
+                                key, esc_val
+                            ),
+                            http_session_id,
+                        );
                         saved += 1;
                     }
                 }
@@ -2447,17 +2684,24 @@ fn handle_http(
                 ),
             )
         } else if method == "GET" && path == "/api/saved-queries" {
-            let _ = engine.execute("CREATE TABLE _luna_saved_queries (qname, qsql);");
-            let res = engine.execute("SELECT qname, qsql FROM _luna_saved_queries;");
+            let _ = engine.execute_in_session(
+                "CREATE TABLE _luna_saved_queries (qname, qsql);",
+                http_session_id,
+            );
+            let res = engine.execute_in_session(
+                "SELECT qname, qsql FROM _luna_saved_queries;",
+                http_session_id,
+            );
             let items: Vec<String> = res
                 .rows
                 .iter()
                 .filter(|r| r.len() >= 2 && !r[0].is_empty())
                 .map(|r| {
+                    let decoded_sql = r[1].replace("\\n", "\n");
                     format!(
                         "{{\"name\":\"{}\",\"sql\":\"{}\"}}",
                         json_escape(&r[0]),
-                        json_escape(&r[1])
+                        json_escape(&decoded_sql)
                     )
                 })
                 .collect();
@@ -2467,19 +2711,32 @@ fn handle_http(
                 format!("{{\"ok\":true,\"queries\":[{}]}}", items.join(",")),
             )
         } else if method == "POST" && path == "/api/saved-queries" {
-            let _ = engine.execute("CREATE TABLE _luna_saved_queries (qname, qsql);");
+            let _ = engine.execute_in_session(
+                "CREATE TABLE _luna_saved_queries (qname, qsql);",
+                http_session_id,
+            );
             if let Some((name_raw, sql_raw)) = body_part.split_once('\n') {
-                let qname = name_raw.trim().replace('\'', "''");
-                let qsql = sql_raw.trim().replace('\'', "''");
+                let qname = name_raw
+                    .trim()
+                    .replace(['\r', '\n'], "")
+                    .replace('\'', "''");
+                let qsql = sql_raw
+                    .trim()
+                    .replace('\r', "")
+                    .replace('\n', "\\n")
+                    .replace('\'', "''");
                 if !qname.is_empty() && !qsql.is_empty() {
-                    let _ = engine.execute(&format!(
-                        "DELETE FROM _luna_saved_queries WHERE qname = '{}';",
-                        qname
-                    ));
-                    let ins = engine.execute(&format!(
-                        "INSERT INTO _luna_saved_queries VALUES ('{}', '{}');",
-                        qname, qsql
-                    ));
+                    let _ = engine.execute_in_session(
+                        &format!("DELETE FROM _luna_saved_queries WHERE qname = '{}';", qname),
+                        http_session_id,
+                    );
+                    let ins = engine.execute_in_session(
+                        &format!(
+                            "INSERT INTO _luna_saved_queries VALUES ('{}', '{}');",
+                            qname, qsql
+                        ),
+                        http_session_id,
+                    );
                     (
                         "200 OK",
                         "application/json",
@@ -2504,8 +2761,14 @@ fn handle_http(
                 )
             }
         } else if method == "POST" && path == "/api/saved-queries/delete" {
-            let _ = engine.execute("CREATE TABLE _luna_saved_queries (qname, qsql);");
-            let qname = body_part.trim().replace('\'', "''");
+            let _ = engine.execute_in_session(
+                "CREATE TABLE _luna_saved_queries (qname, qsql);",
+                http_session_id,
+            );
+            let qname = body_part
+                .trim()
+                .replace(['\r', '\n'], "")
+                .replace('\'', "''");
             if qname.is_empty() {
                 (
                     "400 Bad Request",
@@ -2513,10 +2776,10 @@ fn handle_http(
                     "{\"ok\":false,\"message\":\"Sorgu adı boş olamaz.\"}".to_string(),
                 )
             } else {
-                let del = engine.execute(&format!(
-                    "DELETE FROM _luna_saved_queries WHERE qname = '{}';",
-                    qname
-                ));
+                let del = engine.execute_in_session(
+                    &format!("DELETE FROM _luna_saved_queries WHERE qname = '{}';", qname),
+                    http_session_id,
+                );
                 (
                     "200 OK",
                     "application/json",
@@ -2649,7 +2912,7 @@ fn handle_http(
                 format!("[{}]", items.join(",")),
             )
         } else if method == "POST" && path == "/api/query" {
-            let res = engine.execute_batch(&body_part);
+            let res = engine.execute_batch_in_session(&body_part, http_session_id);
             if res.ok {
                 replicate_to_peers(&replica_peers, &body_part);
             }
@@ -2678,7 +2941,10 @@ fn handle_http(
 
 const MAX_TCP_LINE_BYTES: usize = 1_048_576;
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, String> {
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
     let mut buf = Vec::new();
     let n = reader
         .take((max_bytes + 1) as u64)
@@ -2697,6 +2963,13 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Opt
 }
 
 fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: Arc<Vec<String>>) {
+    let idle_secs = std::env::var("LUNA_TCP_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(60);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(idle_secs)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
@@ -2727,7 +3000,9 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: 
         if !sql.is_empty() {
             if !authenticated {
                 if let Some((cmd, key)) = sql.split_once(' ') {
-                    if cmd.eq_ignore_ascii_case("AUTH") && key.trim() == expected_key {
+                    if cmd.eq_ignore_ascii_case("AUTH")
+                        && constant_time_eq(key.trim().as_bytes(), expected_key.as_bytes())
+                    {
                         authenticated = true;
                         let _ = writeln!(writer, "{{\"ok\":true,\"message\":\"Authenticated\"}}");
                         let _ = writer.flush();
@@ -2761,7 +3036,8 @@ fn main() {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(32);
-    let pool = Arc::new(ThreadPool::new(workers));
+    let http_pool = Arc::new(ThreadPool::new(workers));
+    let tcp_pool = Arc::new(ThreadPool::new(workers));
 
     let replica_peers = Arc::new(
         std::env::var("LUNA_REPLICA_PEERS")
@@ -2823,8 +3099,9 @@ fn main() {
     }
 
     let web_engine = Arc::clone(&engine);
-    let web_pool = Arc::clone(&pool);
+    let web_pool = Arc::clone(&http_pool);
     let web_peers = Arc::clone(&replica_peers);
+    let web_db_path = db_path.clone();
     let rate_map = Arc::new(Mutex::new(HashMap::<String, (u32, Instant)>::new()));
     let web_bind = format!("{}:7432", bind_host);
     thread::spawn(move || {
@@ -2837,7 +3114,8 @@ fn main() {
             let eng = Arc::clone(&web_engine);
             let rm = Arc::clone(&rate_map);
             let peers = Arc::clone(&web_peers);
-            web_pool.execute(move || handle_http(stream, eng, rm, peers, workers));
+            let dbp = web_db_path.clone();
+            web_pool.execute(move || handle_http(stream, eng, dbp, rm, peers, workers));
         }
     });
 
@@ -2850,7 +3128,7 @@ fn main() {
     for stream in tcp_listener.incoming().flatten() {
         let eng = Arc::clone(&engine);
         let peers = Arc::clone(&replica_peers);
-        pool.execute(move || handle_tcp_client(stream, eng, peers));
+        tcp_pool.execute(move || handle_tcp_client(stream, eng, peers));
     }
 }
 
@@ -3018,5 +3296,43 @@ mod tests {
         assert!(WEB_HTML.contains("clearQueryCache"));
         assert!(WEB_HTML.contains("/api/schema"));
         assert!(WEB_HTML.contains("/api/saved-queries/delete"));
+        assert!(WEB_HTML.contains("configureApiKey"));
+        // Ensure inline onclick XSS sinks were replaced with delegated data-action attributes
+        assert!(!WEB_HTML.contains("onclick=\"toggleSort("));
+        assert!(!WEB_HTML.contains("onclick=\"deleteRow("));
+        assert!(!WEB_HTML.contains("onclick='document.getElementById(\"sql-input\")"));
+    }
+
+    #[test]
+    fn test_security_http_smuggling_origin_csrf_and_json_escape() {
+        assert!(
+            parse_content_length_strict("POST /api/query HTTP/1.1\r\nContent-Length: 10").is_ok()
+        );
+        assert!(parse_content_length_strict(
+            "POST /api/query HTTP/1.1\r\nTransfer-Encoding: chunked"
+        )
+        .is_err());
+        assert!(parse_content_length_strict(
+            "POST /api/query HTTP/1.1\r\nContent-Length: 10\r\nContent-Length: 20"
+        )
+        .is_err());
+
+        assert!(is_origin_allowed(
+            "http://127.0.0.1:7432",
+            Some("127.0.0.1:7432")
+        ));
+        assert!(is_origin_allowed(
+            "http://localhost:7432",
+            Some("127.0.0.1:7432")
+        ));
+        assert!(!is_origin_allowed(
+            "https://evil.example.com",
+            Some("127.0.0.1:7432")
+        ));
+
+        assert_eq!(json_escape("a\x00b\x1fc"), "a\\u0000b\\u001fc");
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"secret", b"short"));
     }
 }

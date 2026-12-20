@@ -1,11 +1,21 @@
 import json
+import math
+import re
 import urllib.request
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 
 class LunaClient:
     def __init__(self, base_url="http://127.0.0.1:7432", api_key=None):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
+
+    @staticmethod
+    def _validate_table(table):
+        if not isinstance(table, str) or not _IDENT_RE.match(table):
+            raise ValueError(f"Invalid table identifier: {table!r}")
+        return table
 
     def _request(self, path, method="GET", body=None):
         headers = {"Content-Type": "text/plain; charset=utf-8"}
@@ -26,12 +36,22 @@ class LunaClient:
         return self._request("/api/stats")
 
     def vector_search(self, table, vector, top_k=5):
-        vec_str = "[" + ", ".join(str(x) for x in vector) + "]"
-        return self.query(f"VECTOR_SEARCH({table}, '{vec_str}', {top_k})")
+        safe_table = self._validate_table(table)
+        k = max(1, int(top_k))
+        nums = []
+        for x in vector:
+            f = float(x)
+            if not math.isfinite(f):
+                raise ValueError(f"Invalid vector element: {x!r}")
+            nums.append(str(f))
+        vec_str = "[" + ", ".join(nums) + "]"
+        return self.query(f"VECTOR_SEARCH({safe_table}, '{vec_str}', {k})")
 
     def fulltext_search(self, table, query, top_k=5):
-        safe_query = query.replace("'", "''")
-        return self.query(f"FULLTEXT_SEARCH({table}, '{safe_query}', {top_k})")
+        safe_table = self._validate_table(table)
+        k = max(1, int(top_k))
+        safe_query = str(query).replace("'", "''")
+        return self.query(f"FULLTEXT_SEARCH({safe_table}, '{safe_query}', {k})")
 
     def explain(self, sql):
         return self.query(f"EXPLAIN {sql}")

@@ -907,9 +907,10 @@ fn test_checkpoint_pager_snapshot_and_stats() {
     let eng = LunaEngine::open(&tmp.db).expect("open failed");
     assert!(eng.execute("CREATE TABLE items (name, qty)").ok);
     for i in 0..25 {
-        assert!(eng
-            .execute(&format!("INSERT INTO items VALUES ('item_{}', '{}')", i, i))
-            .ok);
+        assert!(
+            eng.execute(&format!("INSERT INTO items VALUES ('item_{}', '{}')", i, i))
+                .ok
+        );
     }
     let cp = eng.execute("CHECKPOINT");
     assert!(cp.ok, "CHECKPOINT failed: {}", cp.message);
@@ -928,10 +929,16 @@ fn test_where_between_and_is_null() {
     let tmp = TempDb::new("luna_test_between_null");
     let eng = LunaEngine::open(&tmp.db).expect("open failed");
     assert!(eng.execute("CREATE TABLE users (name, email)").ok);
-    assert!(eng.execute("INSERT INTO users VALUES ('Ali', 'ali@x.com')").ok);
+    assert!(
+        eng.execute("INSERT INTO users VALUES ('Ali', 'ali@x.com')")
+            .ok
+    );
     assert!(eng.execute("INSERT INTO users VALUES ('Veli', '')").ok);
     assert!(eng.execute("INSERT INTO users VALUES ('Ayse', 'NULL')").ok);
-    assert!(eng.execute("INSERT INTO users VALUES ('Can', 'can@x.com')").ok);
+    assert!(
+        eng.execute("INSERT INTO users VALUES ('Can', 'can@x.com')")
+            .ok
+    );
 
     let bt = eng.execute("SELECT name FROM users WHERE id BETWEEN 2 AND 3");
     assert!(bt.ok, "BETWEEN failed: {}", bt.message);
@@ -1012,9 +1019,15 @@ fn test_transaction_isolated_per_session_thread() {
     let eng2 = std::sync::Arc::clone(&eng);
     let handle = std::thread::spawn(move || {
         let r_rb = eng2.execute("ROLLBACK");
-        assert!(!r_rb.ok, "other thread must not rollback another session's tx");
+        assert!(
+            !r_rb.ok,
+            "other thread must not rollback another session's tx"
+        );
         let r_cm = eng2.execute("COMMIT");
-        assert!(!r_cm.ok, "other thread must not commit another session's tx");
+        assert!(
+            !r_cm.ok,
+            "other thread must not commit another session's tx"
+        );
     });
     handle.join().unwrap();
 
@@ -1039,7 +1052,10 @@ fn test_chunked_rows_multi_chunk_and_verify_pager() {
     let res = eng.execute_batch(&batch);
     assert!(res.ok, "batch insert failed: {}", res.message);
     assert_eq!(eng.execute("SELECT COUNT(*) FROM big").rows[0][0], "2200");
-    assert!(eng.execute("UPDATE big SET val = 'updated' WHERE id = 1500").ok);
+    assert!(
+        eng.execute("UPDATE big SET val = 'updated' WHERE id = 1500")
+            .ok
+    );
     assert_eq!(
         eng.execute("SELECT val FROM big WHERE id = 1500").rows[0][0],
         "updated"
@@ -1077,7 +1093,8 @@ fn test_distinct_union_and_with_cte() {
     assert!(ua.ok, "UNION ALL failed: {}", ua.message);
     assert_eq!(ua.rows.len(), 5);
 
-    let cte = eng.execute("WITH admins AS (SELECT name FROM a WHERE role = 'admin') SELECT * FROM admins");
+    let cte = eng
+        .execute("WITH admins AS (SELECT name FROM a WHERE role = 'admin') SELECT * FROM admins");
     assert!(cte.ok, "WITH CTE failed: {}", cte.message);
     assert_eq!(cte.rows.len(), 2);
 }
@@ -1107,7 +1124,11 @@ fn test_fast_paths_count_id_range_and_limit_offset_desc() {
 
     // Compound ID bounds + DESC ordering
     let rng_desc = eng.execute("SELECT id FROM fp WHERE id >= 1495 AND id < 1500 ORDER BY id DESC");
-    assert!(rng_desc.ok, "id >= AND id < DESC failed: {}", rng_desc.message);
+    assert!(
+        rng_desc.ok,
+        "id >= AND id < DESC failed: {}",
+        rng_desc.message
+    );
     assert_eq!(
         rng_desc.rows,
         vec![
@@ -1126,12 +1147,23 @@ fn test_fast_paths_count_id_range_and_limit_offset_desc() {
 
     // Early-exit ORDER BY id DESC LIMIT / OFFSET
     let desc_lim = eng.execute("SELECT id FROM fp ORDER BY id DESC LIMIT 3 OFFSET 2");
-    assert!(desc_lim.ok, "ORDER BY id DESC LIMIT/OFFSET failed: {}", desc_lim.message);
-    assert_eq!(desc_lim.rows, vec![vec!["1498"], vec!["1497"], vec!["1496"]]);
+    assert!(
+        desc_lim.ok,
+        "ORDER BY id DESC LIMIT/OFFSET failed: {}",
+        desc_lim.message
+    );
+    assert_eq!(
+        desc_lim.rows,
+        vec![vec!["1498"], vec!["1497"], vec!["1496"]]
+    );
 
     // Early-exit ORDER BY id ASC LIMIT / OFFSET crossing chunk boundary
     let asc_lim = eng.execute("SELECT id FROM fp ORDER BY id ASC LIMIT 3 OFFSET 1023");
-    assert!(asc_lim.ok, "ORDER BY id ASC LIMIT/OFFSET failed: {}", asc_lim.message);
+    assert!(
+        asc_lim.ok,
+        "ORDER BY id ASC LIMIT/OFFSET failed: {}",
+        asc_lim.message
+    );
     assert_eq!(asc_lim.rows, vec![vec!["1024"], vec!["1025"], vec!["1026"]]);
 }
 
@@ -1164,7 +1196,11 @@ fn test_mvcc_query_cache_and_invalidation() {
     let misses1: u64 = stats1.rows[0][3].parse().unwrap();
     assert!(entries1 >= 1, "expected cached entry");
     assert!(hits1 >= 1, "expected at least 1 cache hit, got {}", hits1);
-    assert!(misses1 >= 1, "expected at least 1 cache miss, got {}", misses1);
+    assert!(
+        misses1 >= 1,
+        "expected at least 1 cache miss, got {}",
+        misses1
+    );
 
     // Any write bumps MVCC version and invalidates stale cache entries
     assert!(eng.execute("INSERT INTO ctab VALUES ('Ayse', 'a')").ok);
@@ -1193,7 +1229,10 @@ fn test_prepare_execute_deallocate_and_injection_safety() {
     assert!(eng.execute("CREATE TABLE emp (name, role)").ok);
     assert!(eng.execute("INSERT INTO emp VALUES ('Ali', 'Admin')").ok);
     assert!(eng.execute("INSERT INTO emp VALUES ('Veli', 'User')").ok);
-    assert!(eng.execute("INSERT INTO emp VALUES ('O''Brien', 'User')").ok);
+    assert!(
+        eng.execute("INSERT INTO emp VALUES ('O''Brien', 'User')")
+            .ok
+    );
 
     // Positional '?' placeholder
     assert!(
@@ -1227,7 +1266,11 @@ fn test_prepare_execute_deallocate_and_injection_safety() {
     );
 
     let obrien = eng.execute("EXECUTE find_name('O''Brien')");
-    assert!(obrien.ok, "escaped apostrophe lookup failed: {}", obrien.message);
+    assert!(
+        obrien.ok,
+        "escaped apostrophe lookup failed: {}",
+        obrien.message
+    );
     assert_eq!(obrien.rows, vec![vec!["O'Brien"]]);
 
     // Missing parameter returns error
@@ -1242,7 +1285,10 @@ fn test_prepare_execute_deallocate_and_injection_safety() {
 fn test_scalar_functions_case_when_and_aliases() {
     let tmp = TempDb::new("luna_test_scalar_case");
     let eng = LunaEngine::open(&tmp.db).expect("open failed");
-    assert!(eng.execute("CREATE TABLE scores (name, nick, role, delta, score)").ok);
+    assert!(
+        eng.execute("CREATE TABLE scores (name, nick, role, delta, score)")
+            .ok
+    );
     assert!(
         eng.execute("INSERT INTO scores VALUES ('Alice', '', 'admin', '-12.5', '95.67')")
             .ok
@@ -1262,9 +1308,7 @@ fn test_scalar_functions_case_when_and_aliases() {
     assert!(res.ok, "scalar/CASE SELECT failed: {}", res.message);
     assert_eq!(
         res.columns,
-        vec![
-            "uname", "lrole", "nlen", "dnick", "adelta", "rscore", "pref", "tag", "grade"
-        ]
+        vec!["uname", "lrole", "nlen", "dnick", "adelta", "rscore", "pref", "tag", "grade"]
     );
     assert_eq!(
         res.rows,
@@ -1280,28 +1324,8 @@ fn test_scalar_functions_case_when_and_aliases() {
                 "Alice-admin",
                 "A"
             ],
-            vec![
-                "BOB",
-                "dev",
-                "3",
-                "Bobby",
-                "7",
-                "74.2",
-                "Bob",
-                "Bob-dev",
-                "B"
-            ],
-            vec![
-                "CARA",
-                "qa",
-                "4",
-                "N/A",
-                "3",
-                "55.0",
-                "Car",
-                "Cara-qa",
-                "C"
-            ],
+            vec!["BOB", "dev", "3", "Bobby", "7", "74.2", "Bob", "Bob-dev", "B"],
+            vec!["CARA", "qa", "4", "N/A", "3", "55.0", "Car", "Cara-qa", "C"],
         ]
     );
 }
@@ -1310,21 +1334,36 @@ fn test_scalar_functions_case_when_and_aliases() {
 fn test_schema_details_reports_fks_views_and_indexes() {
     let tmp = TempDb::new("luna_test_schema_details");
     let eng = LunaEngine::open(&tmp.db).expect("open failed");
-    assert!(eng.execute("CREATE TABLE depts (code TEXT PRIMARY KEY, title)").ok);
+    assert!(
+        eng.execute("CREATE TABLE depts (code TEXT PRIMARY KEY, title)")
+            .ok
+    );
     assert!(
         eng.execute(
             "CREATE TABLE staff (name, dept_code, bio, emb, FOREIGN KEY (dept_code) REFERENCES depts(code))"
         )
         .ok
     );
-    assert!(eng.execute("INSERT INTO depts VALUES ('eng', 'Engineering')").ok);
+    assert!(
+        eng.execute("INSERT INTO depts VALUES ('eng', 'Engineering')")
+            .ok
+    );
     assert!(
         eng.execute("INSERT INTO staff VALUES ('Ali', 'eng', 'rust systems', '[1.0, 0.0]')")
             .ok
     );
-    assert!(eng.execute("CREATE INDEX idx_staff_name ON staff (name)").ok);
-    assert!(eng.execute("CREATE VECTOR INDEX idx_staff_emb ON staff (emb)").ok);
-    assert!(eng.execute("CREATE FTS INDEX idx_staff_bio ON staff (bio)").ok);
+    assert!(
+        eng.execute("CREATE INDEX idx_staff_name ON staff (name)")
+            .ok
+    );
+    assert!(
+        eng.execute("CREATE VECTOR INDEX idx_staff_emb ON staff (emb)")
+            .ok
+    );
+    assert!(
+        eng.execute("CREATE FTS INDEX idx_staff_bio ON staff (bio)")
+            .ok
+    );
     assert!(
         eng.execute("CREATE VIEW v_eng AS SELECT name FROM staff WHERE dept_code = 'eng'")
             .ok
@@ -1332,7 +1371,11 @@ fn test_schema_details_reports_fks_views_and_indexes() {
 
     let info = eng.schema_details();
     assert_eq!(info.tables.len(), 2);
-    let staff = info.tables.iter().find(|t| t.name == "staff").expect("staff table");
+    let staff = info
+        .tables
+        .iter()
+        .find(|t| t.name == "staff")
+        .expect("staff table");
     assert_eq!(staff.row_count, 1);
     assert_eq!(staff.foreign_keys.len(), 1);
     assert_eq!(staff.foreign_keys[0].col_name, "dept_code");
@@ -1343,8 +1386,180 @@ fn test_schema_details_reports_fks_views_and_indexes() {
     assert_eq!(info.views[0].0, "v_eng");
 
     assert_eq!(info.indexes.len(), 3);
-    assert!(info.indexes.iter().any(|i| i.kind == "BTREE" && i.name == "idx_staff_name"));
-    assert!(info.indexes.iter().any(|i| i.kind == "HNSW" && i.name == "idx_staff_emb"));
-    assert!(info.indexes.iter().any(|i| i.kind == "BM25" && i.name == "idx_staff_bio"));
+    assert!(info
+        .indexes
+        .iter()
+        .any(|i| i.kind == "BTREE" && i.name == "idx_staff_name"));
+    assert!(info
+        .indexes
+        .iter()
+        .any(|i| i.kind == "HNSW" && i.name == "idx_staff_emb"));
+    assert!(info
+        .indexes
+        .iter()
+        .any(|i| i.kind == "BM25" && i.name == "idx_staff_bio"));
 }
 
+#[test]
+fn test_security_backup_path_confinement() {
+    let tmp = TempDb::new("luna_sec_backup");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE t (x)").ok);
+    assert!(eng.execute("INSERT INTO t VALUES ('ok')").ok);
+
+    // Must reject arbitrary absolute path outside DB directory
+    let bad_abs = eng.execute("BACKUP '/etc/luna_evil_backup.db'");
+    assert!(!bad_abs.ok, "BACKUP to /etc must be rejected");
+    let bad_trav = eng.execute("BACKUP '../escape.db'");
+    assert!(!bad_trav.ok, "BACKUP with .. must be rejected");
+
+    // Relative filename inside DB directory must succeed
+    let rel_name = format!("luna_sec_rel_bak_{}.db", std::process::id());
+    let ok_rel = eng.execute(&format!("BACKUP '{}'", rel_name));
+    assert!(
+        ok_rel.ok,
+        "relative BACKUP in DB dir failed: {}",
+        ok_rel.message
+    );
+    let expected = tmp.db.parent().unwrap().join(&rel_name);
+    assert!(expected.exists());
+    let _ = std::fs::remove_file(&expected);
+}
+
+#[test]
+fn test_security_recursion_depth_limits_and_cte_isolation() {
+    let tmp = TempDb::new("luna_sec_recursion");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE items (name)").ok);
+    assert!(eng.execute("INSERT INTO items VALUES ('a')").ok);
+
+    // Self-recursive PREPARE/EXECUTE must fail cleanly without stack overflow
+    assert!(eng.execute("PREPARE loop_stmt AS EXECUTE loop_stmt()").ok);
+    let r = eng.execute("EXECUTE loop_stmt()");
+    assert!(!r.ok);
+    assert!(
+        r.message.contains("recursion depth"),
+        "unexpected error: {}",
+        r.message
+    );
+
+    // Deeply nested scalar expression must fail cleanly
+    let mut nested = "name".to_string();
+    for _ in 0..45 {
+        nested = format!("UPPER({})", nested);
+    }
+    let r_deep = eng.execute(&format!("SELECT {} FROM items", nested));
+    assert!(!r_deep.ok);
+    assert!(r_deep.message.contains("depth limit"));
+
+    // WITH CTE must reject non-SELECT outer queries (e.g. DELETE)
+    let r_mut_cte = eng.execute("WITH c AS (SELECT name FROM items) DELETE FROM items");
+    assert!(!r_mut_cte.ok);
+    assert_eq!(eng.execute("SELECT COUNT(*) FROM items").rows[0][0], "1");
+}
+
+#[test]
+fn test_security_cross_session_write_rejected_before_memory_mutation() {
+    let tmp = TempDb::new("luna_sec_tx_precheck");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE t (x)").ok);
+    assert!(eng.execute("INSERT INTO t VALUES ('keep')").ok);
+
+    // Session 1 starts a transaction
+    assert!(eng.execute_in_session("BEGIN", 101).ok);
+
+    // Session 2 tries to DROP TABLE or INSERT -> must fail AND leave table intact!
+    let r_drop = eng.execute_in_session("DROP TABLE t", 202);
+    assert!(
+        !r_drop.ok,
+        "other session must not drop table during active tx"
+    );
+    let r_ins = eng.execute_in_session("INSERT INTO t VALUES ('bad')", 202);
+    assert!(!r_ins.ok, "other session must not insert during active tx");
+    let r_batch = eng.execute_batch_in_session(
+        "INSERT INTO t VALUES ('b1'); INSERT INTO t VALUES ('b2');",
+        202,
+    );
+    assert!(
+        !r_batch.ok,
+        "other session batch must not write during active tx"
+    );
+
+    // Table 't' must still exist with exactly 1 row
+    assert_eq!(
+        eng.execute_in_session("SELECT COUNT(*) FROM t", 101).rows[0][0],
+        "1"
+    );
+    assert!(eng.execute_in_session("COMMIT", 101).ok);
+}
+
+#[test]
+fn test_security_incoming_fk_prevents_delete_and_drop() {
+    let tmp = TempDb::new("luna_sec_fk_incoming");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(
+        eng.execute("CREATE TABLE depts (code TEXT PRIMARY KEY, title)")
+            .ok
+    );
+    assert!(
+        eng.execute(
+            "CREATE TABLE staff (name, dept_code, FOREIGN KEY (dept_code) REFERENCES depts(code))"
+        )
+        .ok
+    );
+    assert!(
+        eng.execute("INSERT INTO depts VALUES ('eng', 'Engineering')")
+            .ok
+    );
+    assert!(eng.execute("INSERT INTO staff VALUES ('Ali', 'eng')").ok);
+
+    // Deleting referenced parent row or dropping referenced parent table must fail
+    assert!(!eng.execute("DELETE FROM depts WHERE code = 'eng'").ok);
+    assert!(!eng.execute("DROP TABLE depts").ok);
+
+    // After deleting child row, parent row can be deleted
+    assert!(eng.execute("DELETE FROM staff WHERE name = 'Ali'").ok);
+    assert!(eng.execute("DELETE FROM depts WHERE code = 'eng'").ok);
+    // Dropping parent table still blocked while child schema holds FK
+    assert!(!eng.execute("DROP TABLE depts").ok);
+    assert!(eng.execute("DROP TABLE staff").ok);
+    assert!(eng.execute("DROP TABLE depts").ok);
+}
+
+#[test]
+fn test_distinct_limit_aggregate_aliases_and_batch_execute_wal() {
+    let tmp = TempDb::new("luna_sec_distinct_alias_exec");
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+        assert!(eng.execute("CREATE TABLE d (grp, val)").ok);
+        assert!(eng.execute("INSERT INTO d VALUES ('a', '10')").ok);
+        assert!(eng.execute("INSERT INTO d VALUES ('a', '20')").ok);
+        assert!(eng.execute("INSERT INTO d VALUES ('b', '30')").ok);
+        assert!(eng.execute("INSERT INTO d VALUES ('c', '40')").ok);
+
+        // DISTINCT must deduplicate BEFORE applying LIMIT
+        let dist = eng.execute("SELECT DISTINCT grp FROM d LIMIT 2");
+        assert!(dist.ok, "DISTINCT LIMIT failed: {}", dist.message);
+        assert_eq!(dist.rows.len(), 2);
+
+        // COUNT(*) AS total and SUM(val) AS s
+        let cnt = eng.execute("SELECT COUNT(*) AS total FROM d");
+        assert!(cnt.ok);
+        assert_eq!(cnt.columns, vec!["total"]);
+        assert_eq!(cnt.rows, vec![vec!["4"]]);
+
+        let sum = eng.execute("SELECT SUM(val) AS total_val FROM d");
+        assert!(sum.ok);
+        assert_eq!(sum.columns, vec!["total_val"]);
+        assert_eq!(sum.rows, vec![vec!["100"]]);
+
+        // PREPARE + EXECUTE inside execute_batch must persist to WAL
+        let b = eng.execute_batch(
+            "PREPARE add_d AS INSERT INTO d VALUES (?, ?); EXECUTE add_d('z', '99');",
+        );
+        assert!(b.ok, "batch PREPARE+EXECUTE failed: {}", b.message);
+    }
+
+    let eng2 = LunaEngine::open(&tmp.db).expect("reopen failed");
+    assert_eq!(eng2.execute("SELECT COUNT(*) FROM d").rows[0][0], "5");
+}

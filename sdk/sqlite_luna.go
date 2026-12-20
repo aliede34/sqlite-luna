@@ -71,7 +71,25 @@ func (c *Client) Stats() (string, error) {
 	return c.request("GET", "/api/stats", "")
 }
 
+func validateTableIdent(table string) error {
+	if len(table) == 0 || len(table) > 128 {
+		return fmt.Errorf("invalid table identifier: %q", table)
+	}
+	for i := 0; i < len(table); i++ {
+		c := table[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if (i == 0 && !isLetter) || (i > 0 && !isLetter && !isDigit) {
+			return fmt.Errorf("invalid table identifier: %q", table)
+		}
+	}
+	return nil
+}
+
 func (c *Client) VectorSearch(table string, vector []float64, topK int) (string, error) {
+	if err := validateTableIdent(table); err != nil {
+		return "", err
+	}
 	if topK <= 0 {
 		topK = 5
 	}
@@ -84,6 +102,9 @@ func (c *Client) VectorSearch(table string, vector []float64, topK int) (string,
 }
 
 func (c *Client) FulltextSearch(table, query string, topK int) (string, error) {
+	if err := validateTableIdent(table); err != nil {
+		return "", err
+	}
 	if topK <= 0 {
 		topK = 5
 	}

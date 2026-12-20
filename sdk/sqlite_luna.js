@@ -24,14 +24,31 @@ export class LunaClient {
     return this._request("/api/stats");
   }
 
+  _validateTable(table) {
+    const t = String(table ?? "");
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(t)) {
+      throw new Error(`Invalid table identifier: ${t}`);
+    }
+    return t;
+  }
+
   vectorSearch(table, vector, topK = 5) {
-    const vecStr = `[${vector.join(", ")}]`;
-    return this.query(`VECTOR_SEARCH(${table}, '${vecStr}', ${topK})`);
+    const safeTable = this._validateTable(table);
+    const k = Math.max(1, parseInt(topK, 10) || 5);
+    const nums = vector.map((v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) throw new Error(`Invalid vector element: ${v}`);
+      return String(n);
+    });
+    const vecStr = `[${nums.join(", ")}]`;
+    return this.query(`VECTOR_SEARCH(${safeTable}, '${vecStr}', ${k})`);
   }
 
   fulltextSearch(table, query, topK = 5) {
+    const safeTable = this._validateTable(table);
+    const k = Math.max(1, parseInt(topK, 10) || 5);
     const safeQuery = String(query).replace(/'/g, "''");
-    return this.query(`FULLTEXT_SEARCH(${table}, '${safeQuery}', ${topK})`);
+    return this.query(`FULLTEXT_SEARCH(${safeTable}, '${safeQuery}', ${k})`);
   }
 
   explain(sql) {
@@ -39,18 +56,18 @@ export class LunaClient {
   }
 
   batch(sql) {
-    return this._request('POST', '/api/batch', sql);
+    return this._request("/api/batch", "POST", sql);
   }
 
   cluster() {
-    return this._request('GET', '/api/cluster');
+    return this._request("/api/cluster", "GET");
   }
 
   perf() {
-    return this._request('GET', '/api/perf');
+    return this._request("/api/perf", "GET");
   }
 
   databases() {
-    return this._request('GET', '/api/databases');
+    return this._request("/api/databases", "GET");
   }
 }

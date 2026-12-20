@@ -118,7 +118,10 @@ impl Page {
         if slot_id >= self.slot_count() {
             return None;
         }
-        let pos = PAGE_HEADER_SIZE + (slot_id as usize) * SLOT_SIZE;
+        let pos = PAGE_HEADER_SIZE.checked_add((slot_id as usize).checked_mul(SLOT_SIZE)?)?;
+        if pos.checked_add(SLOT_SIZE)? > PAGE_SIZE {
+            return None;
+        }
         let offset = u16::from_le_bytes(self.data[pos..pos + 2].try_into().unwrap());
         let len = u16::from_le_bytes(self.data[pos + 2..pos + 4].try_into().unwrap());
         Some((offset, len))
@@ -126,6 +129,9 @@ impl Page {
 
     fn write_slot(&mut self, slot_id: u16, offset: u16, len: u16) {
         let pos = PAGE_HEADER_SIZE + (slot_id as usize) * SLOT_SIZE;
+        if pos + SLOT_SIZE > PAGE_SIZE {
+            return;
+        }
         self.data[pos..pos + 2].copy_from_slice(&offset.to_le_bytes());
         self.data[pos + 2..pos + 4].copy_from_slice(&len.to_le_bytes());
     }
@@ -422,13 +428,17 @@ impl BufferPool {
         if self.frames.len() >= self.capacity {
             let victim_id = self
                 .lru
-                .pop_front()
+                .front()
+                .copied()
                 .ok_or_else(|| "BufferPool LRU queue empty during eviction".to_string())?;
-            if let Some(mut victim) = self.frames.remove(&victim_id) {
+            if let Some(victim) = self.frames.get_mut(&victim_id) {
                 if victim.dirty {
                     self.pager.write_page(&mut victim.page)?;
+                    victim.dirty = false;
                 }
             }
+            self.lru.pop_front();
+            self.frames.remove(&victim_id);
         }
 
         let page = self.pager.read_page(page_id)?;
@@ -662,5 +672,13 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_corrupted_slot_count_does_not_panic() {
+        let mut page = Page::new(0, PAGE_TYPE_DATA);
+        page.set_slot_count(u16::MAX);
+        assert_eq!(page.get_tuple(2000), None);
+        assert!(!page.delete_tuple(2000));
     }
 }

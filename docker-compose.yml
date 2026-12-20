@@ -7,6 +7,7 @@ services:
       - "127.0.0.1:7433:7433"
     environment:
       - LUNA_BIND_ADDR=0.0.0.0
+      - LUNA_ALLOW_INSECURE_PLAINTEXT=1
       - LUNA_API_KEY=${LUNA_API_KEY:?LUNA_API_KEY must be set}
       - LUNA_REPLICA_PEERS=http://luna-follower:7432
       - LUNA_AUTO_BACKUP_SECS=300
@@ -24,6 +25,7 @@ services:
       - "127.0.0.1:7435:7433"
     environment:
       - LUNA_BIND_ADDR=0.0.0.0
+      - LUNA_ALLOW_INSECURE_PLAINTEXT=1
       - LUNA_API_KEY=${LUNA_API_KEY:?LUNA_API_KEY must be set}
     volumes:
       - luna_follower_data:/data
