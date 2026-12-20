@@ -1,11 +1,11 @@
 use luna_core::{LunaEngine, QueryResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static WAF_BLOCKED: AtomicU64 = AtomicU64::new(0);
 static REPLICATION_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -14,6 +14,180 @@ static START_TIME: OnceLock<Instant> = OnceLock::new();
 
 fn uptime_seconds() -> u64 {
     START_TIME.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CdcEvent {
+    id: u64,
+    timestamp_ms: u64,
+    op: String,
+    table: String,
+    sql: String,
+    message: String,
+}
+
+impl CdcEvent {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"id\":{},\"timestamp_ms\":{},\"op\":\"{}\",\"table\":\"{}\",\"sql\":\"{}\",\"message\":\"{}\"}}",
+            self.id,
+            self.timestamp_ms,
+            json_escape(&self.op),
+            json_escape(&self.table),
+            json_escape(&self.sql),
+            json_escape(&self.message),
+        )
+    }
+
+    fn to_sse(&self) -> String {
+        format!("id: {}\nevent: cdc\ndata: {}\n\n", self.id, self.to_json())
+    }
+}
+
+struct CdcState {
+    next_id: u64,
+    events: VecDeque<CdcEvent>,
+}
+
+struct CdcBroadcaster {
+    capacity: usize,
+    state: Mutex<CdcState>,
+    notify: Condvar,
+}
+
+impl CdcBroadcaster {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            state: Mutex::new(CdcState {
+                next_id: 1,
+                events: VecDeque::with_capacity(capacity),
+            }),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, op: &str, table: &str, sql: &str, message: &str) -> CdcEvent {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.saturating_add(1);
+        let ev = CdcEvent {
+            id,
+            timestamp_ms: ts,
+            op: op.to_string(),
+            table: table.to_string(),
+            sql: sql.to_string(),
+            message: message.to_string(),
+        };
+        if guard.events.len() >= self.capacity {
+            guard.events.pop_front();
+        }
+        guard.events.push_back(ev.clone());
+        self.notify.notify_all();
+        ev
+    }
+
+    fn publish_sql(&self, sql: &str, message: &str) -> usize {
+        let ops = extract_cdc_ops(sql);
+        let count = ops.len();
+        for (op, table, stmt) in ops {
+            self.publish(&op, &table, &stmt, message);
+        }
+        count
+    }
+
+    fn events_since(&self, last_id: u64) -> Vec<CdcEvent> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .events
+            .iter()
+            .filter(|e| e.id > last_id)
+            .cloned()
+            .collect()
+    }
+
+    fn wait_for_events(&self, last_id: u64, timeout: Duration) -> Vec<CdcEvent> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .notify
+            .wait_timeout_while(guard, timeout, |st| {
+                !st.events.back().map(|e| e.id > last_id).unwrap_or(false)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .events
+            .iter()
+            .filter(|e| e.id > last_id)
+            .cloned()
+            .collect()
+    }
+}
+
+fn clean_sql_ident(raw: &str) -> String {
+    let base = raw.split('(').next().unwrap_or(raw);
+    base.trim()
+        .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']' || c == ';')
+        .to_string()
+}
+
+fn extract_cdc_ops(sql: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for raw_stmt in sql.split(';') {
+        let stmt = raw_stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = stmt.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let first = tokens[0].to_ascii_uppercase();
+        match first.as_str() {
+            "INSERT" | "REPLACE" => {
+                // INSERT [OR <action>] INTO <table> ...
+                if let Some(into_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("INTO")) {
+                    if let Some(tbl_tok) = tokens.get(into_pos + 1) {
+                        let table = clean_sql_ident(tbl_tok);
+                        if !table.is_empty() {
+                            out.push(("INSERT".to_string(), table, stmt.to_string()));
+                        }
+                    }
+                }
+            }
+            "UPDATE" => {
+                // UPDATE [OR <action>] <table> SET ...
+                let tbl_idx = if tokens.get(1).map(|t| t.eq_ignore_ascii_case("OR")).unwrap_or(false) {
+                    3
+                } else {
+                    1
+                };
+                if let Some(tbl_tok) = tokens.get(tbl_idx) {
+                    let table = clean_sql_ident(tbl_tok);
+                    if !table.is_empty() {
+                        out.push(("UPDATE".to_string(), table, stmt.to_string()));
+                    }
+                }
+            }
+            "DELETE" => {
+                // DELETE FROM <table> ...
+                if let Some(from_pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("FROM")) {
+                    if let Some(tbl_tok) = tokens.get(from_pos + 1) {
+                        let table = clean_sql_ident(tbl_tok);
+                        if !table.is_empty() {
+                            out.push(("DELETE".to_string(), table, stmt.to_string()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -416,6 +590,7 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="cluster" onclick="switchTab('cluster')"><i class="bi bi-hdd-stack me-1"></i>Küme &amp; Pager</button></li>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="perf" onclick="switchTab('perf')"><i class="bi bi-speedometer2 me-1"></i>Performans</button></li>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="schema" onclick="switchTab('schema')"><i class="bi bi-bounding-box me-1"></i>Şema &amp; ER</button></li>
+          <li class="nav-item"><button class="nav-link text-nowrap" data-tab="stream" onclick="switchTab('stream')"><i class="bi bi-broadcast me-1"></i>Canlı Akış</button></li>
         </ul>
       </div>
 
@@ -561,6 +736,46 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
 
         <!-- IMPORT / BATCH PROCESSING -->
         <section id="pane-import" class="d-none">
+          <div class="card shadow-sm mb-3" id="import-wizard-card">
+            <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+              <span class="fw-semibold"><i class="bi bi-magic me-1"></i>CSV / JSON Import Wizard</span>
+              <span class="badge text-bg-info mono" id="wizard-summary-badge">hazır</span>
+            </div>
+            <div class="card-body">
+              <div class="row g-2 mb-2 align-items-end">
+                <div class="col-md-5">
+                  <label class="form-label small fw-semibold mb-1" for="wizard-file">.csv veya .json dosyası yükleyin</label>
+                  <input type="file" id="wizard-file" accept=".csv,.json,.txt" class="form-control form-control-sm">
+                </div>
+                <div class="col-md-4">
+                  <label class="form-label small fw-semibold mb-1" for="wizard-table">Hedef Tablo Adı</label>
+                  <input type="text" id="wizard-table" class="form-control form-control-sm mono" value="imported_data" placeholder="imported_data">
+                </div>
+                <div class="col-md-3">
+                  <label class="form-label small fw-semibold mb-1" for="wizard-format">Format</label>
+                  <select id="wizard-format" class="form-select form-select-sm mono">
+                    <option value="auto" selected>Otomatik (CSV / JSON)</option>
+                    <option value="csv">CSV</option>
+                    <option value="json">JSON Dizisi</option>
+                  </select>
+                </div>
+              </div>
+              <textarea id="wizard-input" class="form-control mono sql-editor mb-2" rows="5" placeholder="name,age,role&#10;Ali,30,Admin&#10;Veli,25,User&#10;&#10;veya JSON dizisi: [{&quot;name&quot;:&quot;Ali&quot;,&quot;age&quot;:30}]"></textarea>
+              <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                <button type="button" class="btn btn-sm btn-outline-primary" data-action="wizard-preview"><i class="bi bi-eye me-1"></i>Önizle (İlk 5 Satır)</button>
+                <button type="button" class="btn btn-sm btn-success" data-action="wizard-import" id="wizard-import-btn"><i class="bi bi-database-add me-1"></i>Tablo Oluştur &amp; İçe Aktar (/api/batch)</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary" data-action="wizard-clear"><i class="bi bi-x-circle me-1"></i>Temizle</button>
+                <span class="small text-body-secondary mono" id="wizard-status"></span>
+              </div>
+              <div id="wizard-preview-wrap" class="d-none">
+                <div class="small text-body-secondary mb-1" id="wizard-cols-info"></div>
+                <div class="table-responsive border rounded">
+                  <table class="table table-sm table-striped table-hover mb-0 mono small" id="wizard-preview-table"></table>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="card shadow-sm">
             <div class="card-header d-flex justify-content-between align-items-center">
               <span class="fw-semibold"><i class="bi bi-layers me-1"></i>Batch Processing &amp; SQL İçe Aktar</span>
@@ -662,6 +877,47 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
                 <div class="card-header fw-semibold"><i class="bi bi-eye text-success me-1"></i>Görünümler (VIEW)</div>
                 <div class="card-body p-0 table-responsive" id="schema-views-body"><div class="p-3 text-body-secondary small">Görünüm yok.</div></div>
               </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- LIVE TAIL (CDC STREAM) -->
+        <section id="pane-stream" class="d-none">
+          <div class="card shadow-sm">
+            <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+              <div class="d-flex align-items-center gap-2">
+                <span class="fw-semibold"><i class="bi bi-broadcast text-danger me-1"></i>Canlı CDC Akışı (SSE /api/stream)</span>
+                <span id="cdc-status-badge" class="badge text-bg-secondary">Bağlı Değil</span>
+                <span id="cdc-count-badge" class="badge text-bg-dark border border-secondary">0 olay</span>
+              </div>
+              <div class="d-flex flex-wrap align-items-center gap-2">
+                <input id="cdc-filter-table" class="form-control form-control-sm" style="width:160px" placeholder="Tablo filtresi..." oninput="renderCdcFeed()">
+                <select id="cdc-filter-op" class="form-select form-select-sm" style="width:120px" onchange="renderCdcFeed()">
+                  <option value="">Tüm İşlemler</option>
+                  <option value="INSERT">INSERT</option>
+                  <option value="UPDATE">UPDATE</option>
+                  <option value="DELETE">DELETE</option>
+                </select>
+                <button id="cdc-toggle-btn" class="btn btn-sm btn-success" onclick="toggleCdcStream()"><i class="bi bi-play-fill me-1"></i>Başlat</button>
+                <button class="btn btn-sm btn-outline-secondary" onclick="clearCdcFeed()"><i class="bi bi-trash me-1"></i>Temizle</button>
+              </div>
+            </div>
+            <div class="card-body p-0 table-responsive" style="max-height:520px;overflow-y:auto">
+              <table class="table table-sm table-hover align-middle mb-0">
+                <thead class="table-dark sticky-top">
+                  <tr>
+                    <th style="width:70px">ID</th>
+                    <th style="width:105px">Zaman</th>
+                    <th style="width:95px">İşlem</th>
+                    <th style="width:140px">Tablo</th>
+                    <th>SQL</th>
+                    <th style="width:180px">Sonuç</th>
+                  </tr>
+                </thead>
+                <tbody id="cdc-feed-body">
+                  <tr><td colspan="6" class="text-center text-body-secondary py-4 small">Henüz CDC olayı yok. INSERT / UPDATE / DELETE çalıştırıldığında burada canlı görünür.</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </section>
@@ -1147,6 +1403,133 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       else if (tab === 'cluster') loadClusterAndPager();
       else if (tab === 'perf') loadPerfTab();
       else if (tab === 'schema') loadSchemaTab();
+      else if (tab === 'stream') loadStreamTab();
+    }
+
+    let cdcEvents = [];
+    let cdcAbort = null;
+    let cdcLastId = 0;
+
+    function updateCdcUiState(connected, errText) {
+      const badge = document.getElementById('cdc-status-badge');
+      const btn = document.getElementById('cdc-toggle-btn');
+      if (!badge || !btn) return;
+      if (connected) {
+        badge.className = 'badge text-bg-success';
+        badge.textContent = 'Canlı Bağlı';
+        btn.className = 'btn btn-sm btn-outline-danger';
+        btn.innerHTML = '<i class="bi bi-stop-fill me-1"></i>Durdur';
+      } else {
+        badge.className = errText ? 'badge text-bg-danger' : 'badge text-bg-secondary';
+        badge.textContent = errText || 'Bağlı Değil';
+        btn.className = 'btn btn-sm btn-success';
+        btn.innerHTML = '<i class="bi bi-play-fill me-1"></i>Başlat';
+      }
+    }
+
+    function renderCdcFeed() {
+      const tbody = document.getElementById('cdc-feed-body');
+      const countBadge = document.getElementById('cdc-count-badge');
+      if (!tbody) return;
+      const tblFilter = (document.getElementById('cdc-filter-table')?.value || '').trim().toLowerCase();
+      const opFilter = (document.getElementById('cdc-filter-op')?.value || '').trim().toUpperCase();
+      const filtered = cdcEvents.filter(ev => {
+        if (opFilter && ev.op !== opFilter) return false;
+        if (tblFilter && !(ev.table || '').toLowerCase().includes(tblFilter)) return false;
+        return true;
+      });
+      if (countBadge) countBadge.textContent = filtered.length + ' olay';
+      if (!filtered.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="text-center text-body-secondary py-4 small">Henüz CDC olayı yok. INSERT / UPDATE / DELETE çalıştırıldığında burada canlı görünür.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = filtered.slice(0, 200).map(ev => {
+        const opCls = ev.op === 'INSERT' ? 'text-bg-success' : (ev.op === 'UPDATE' ? 'text-bg-warning' : 'text-bg-danger');
+        const ts = ev.timestamp_ms ? new Date(ev.timestamp_ms).toLocaleTimeString() : '-';
+        return `<tr>
+          <td class="font-monospace small text-body-secondary">${esc(String(ev.id))}</td>
+          <td class="font-monospace small">${esc(ts)}</td>
+          <td><span class="badge ${opCls}">${esc(ev.op)}</span></td>
+          <td class="fw-semibold small">${esc(ev.table)}</td>
+          <td class="font-monospace small text-break">${esc(ev.sql)}</td>
+          <td class="small text-body-secondary">${esc(ev.message || '')}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    function clearCdcFeed() {
+      cdcEvents = [];
+      renderCdcFeed();
+    }
+
+    function stopCdcStream() {
+      if (cdcAbort) {
+        cdcAbort.abort();
+        cdcAbort = null;
+      }
+      updateCdcUiState(false);
+    }
+
+    async function startCdcStream() {
+      stopCdcStream();
+      cdcAbort = new AbortController();
+      updateCdcUiState(true);
+      try {
+        const url = cdcLastId > 0 ? ('/api/stream?since=' + cdcLastId) : '/api/stream';
+        const resp = await fetch(url, {
+          headers: { 'Accept': 'text/event-stream' },
+          signal: cdcAbort.signal
+        });
+        if (!resp.ok || !resp.body) {
+          updateCdcUiState(false, 'Hata: HTTP ' + resp.status);
+          cdcAbort = null;
+          return;
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split('\n\n');
+          buf = frames.pop() || '';
+          for (const frame of frames) {
+            const dataLine = frame.split('\n').find(l => l.startsWith('data:'));
+            if (!dataLine) continue;
+            try {
+              const ev = JSON.parse(dataLine.slice(5).trim());
+              if (ev && typeof ev.id === 'number') {
+                if (ev.id > cdcLastId) cdcLastId = ev.id;
+                if (!cdcEvents.some(x => x.id === ev.id)) {
+                  cdcEvents.unshift(ev);
+                  if (cdcEvents.length > 500) cdcEvents.length = 500;
+                }
+              }
+            } catch (_) {}
+          }
+          renderCdcFeed();
+        }
+        updateCdcUiState(false);
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          updateCdcUiState(false);
+        } else {
+          updateCdcUiState(false, 'Bağlantı kesildi');
+        }
+      } finally {
+        cdcAbort = null;
+      }
+    }
+
+    function toggleCdcStream() {
+      if (cdcAbort) stopCdcStream();
+      else startCdcStream();
+    }
+
+    function loadStreamTab() {
+      renderCdcFeed();
+      if (!cdcAbort) startCdcStream();
     }
 
     function goHome() {
@@ -1503,6 +1886,200 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       }
       showToast(failed === 0, `Batch tamamlandı: ${stmts.length} komut (${failed} hatalı batch).`);
       await refreshAll();
+    }
+
+    function sanitizeSqlIdent(name, fallback, prefix) {
+      let s = String(name === null || name === undefined ? '' : name)
+        .trim()
+        .replace(/[^a-zA-Z0-9_]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .toLowerCase();
+      if (!s) s = fallback || 'col';
+      if (/^[0-9]/.test(s)) s = (prefix || 'c_') + s;
+      return s;
+    }
+
+    function dedupeSqlIdents(rawNames) {
+      const seen = Object.create(null);
+      return rawNames.map((raw, idx) => {
+        const base = sanitizeSqlIdent(raw, `col_${idx + 1}`, 'c_');
+        if (!seen[base]) {
+          seen[base] = 1;
+          return base;
+        }
+        let n = seen[base] + 1;
+        while (seen[`${base}_${n}`]) n++;
+        seen[base] = n;
+        const unique = `${base}_${n}`;
+        seen[unique] = 1;
+        return unique;
+      });
+    }
+
+    function sqlLiteral(val) {
+      if (val === null || val === undefined) return 'NULL';
+      if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
+      if (typeof val === 'boolean') return val ? '1' : '0';
+      const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
+      return "'" + str.replace(/'/g, "''") + "'";
+    }
+
+    function parseCsvText(text) {
+      const rows = [];
+      let row = [];
+      let field = '';
+      let inQuotes = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inQuotes) {
+          if (ch === '"') {
+            if (text[i + 1] === '"') { field += '"'; i++; }
+            else inQuotes = false;
+          } else {
+            field += ch;
+          }
+        } else if (ch === '"') {
+          inQuotes = true;
+        } else if (ch === ',') {
+          row.push(field);
+          field = '';
+        } else if (ch === '\r' || ch === '\n') {
+          if (ch === '\r' && text[i + 1] === '\n') i++;
+          row.push(field);
+          field = '';
+          if (row.some(cell => cell.trim() !== '')) rows.push(row);
+          row = [];
+        } else {
+          field += ch;
+        }
+      }
+      if (field.length > 0 || row.length > 0) {
+        row.push(field);
+        if (row.some(cell => cell.trim() !== '')) rows.push(row);
+      }
+      return rows;
+    }
+
+    function parseWizardData() {
+      const raw = (document.getElementById('wizard-input').value || '').trim();
+      if (!raw) throw new Error('Lütfen CSV veya JSON verisi girin.');
+      const fmtSel = document.getElementById('wizard-format').value || 'auto';
+      const format = fmtSel === 'auto' ? (raw.startsWith('[') ? 'json' : 'csv') : fmtSel;
+      const tableInput = document.getElementById('wizard-table').value || 'imported_data';
+      const tableName = sanitizeSqlIdent(tableInput, 'imported_data', 't_');
+
+      if (format === 'json') {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed) || parsed.length === 0) {
+          throw new Error('JSON verisi boş olmayan bir dizi (array) olmalıdır.');
+        }
+        const rawKeys = [];
+        const keySet = new Set();
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            for (const k of Object.keys(item)) {
+              if (!keySet.has(k)) { keySet.add(k); rawKeys.push(k); }
+            }
+          }
+        }
+        if (!rawKeys.length) throw new Error('JSON dizisi nesne (object) öğeleri içermelidir.');
+        const columns = dedupeSqlIdents(rawKeys);
+        const rows = parsed
+          .filter(item => item && typeof item === 'object' && !Array.isArray(item))
+          .map(item => rawKeys.map(k => (Object.prototype.hasOwnProperty.call(item, k) ? item[k] : null)));
+        return { format: 'json', tableName, columns, rows };
+      }
+
+      const matrix = parseCsvText(raw);
+      if (matrix.length < 2) {
+        throw new Error('CSV en az 1 başlık satırı ve 1 veri satırı içermelidir.');
+      }
+      const columns = dedupeSqlIdents(matrix[0]);
+      const rows = matrix.slice(1).map(r => columns.map((_, idx) => (idx < r.length ? r[idx] : null)));
+      return { format: 'csv', tableName, columns, rows };
+    }
+
+    function loadWizardFile(input) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      const baseName = file.name.replace(/\.[^.]+$/, '');
+      const tblEl = document.getElementById('wizard-table');
+      if (baseName) tblEl.value = sanitizeSqlIdent(baseName, 'imported_data', 't_');
+      const fmtEl = document.getElementById('wizard-format');
+      if (/\.json$/i.test(file.name)) fmtEl.value = 'json';
+      else if (/\.csv$/i.test(file.name)) fmtEl.value = 'csv';
+      const reader = new FileReader();
+      reader.onload = e => {
+        document.getElementById('wizard-input').value = e.target.result || '';
+        previewImportWizard();
+      };
+      reader.readAsText(file);
+    }
+
+    function previewImportWizard() {
+      const status = document.getElementById('wizard-status');
+      const badge = document.getElementById('wizard-summary-badge');
+      const wrap = document.getElementById('wizard-preview-wrap');
+      const info = document.getElementById('wizard-cols-info');
+      const table = document.getElementById('wizard-preview-table');
+      try {
+        const parsed = parseWizardData();
+        const previewRows = parsed.rows.slice(0, 5);
+        badge.textContent = `${parsed.format.toUpperCase()} • ${parsed.rows.length} satır • ${parsed.columns.length} sütun`;
+        status.textContent = `Tablo: ${parsed.tableName}`;
+        info.innerHTML = `Hedef tablo: <code class="fw-semibold">${esc(parsed.tableName)}</code> • Sütunlar: ${parsed.columns.map(c => `<span class="badge text-bg-secondary me-1">${esc(c)}</span>`).join('')} • İlk ${previewRows.length} / ${parsed.rows.length} satır`;
+        const thead = `<thead><tr>${parsed.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>`;
+        const tbody = `<tbody>${previewRows.map(r => `<tr>${r.map(v => `<td>${v === null || v === undefined ? '<span class="text-body-secondary">NULL</span>' : esc(typeof v === 'object' ? JSON.stringify(v) : String(v))}</td>`).join('')}</tr>`).join('')}</tbody>`;
+        table.innerHTML = thead + tbody;
+        wrap.classList.remove('d-none');
+        return parsed;
+      } catch (err) {
+        wrap.classList.add('d-none');
+        badge.textContent = 'hata';
+        status.textContent = err.message || String(err);
+        showToast(false, err.message || 'Veri ayrıştırılamadı.');
+        return null;
+      }
+    }
+
+    function clearImportWizard() {
+      document.getElementById('wizard-file').value = '';
+      document.getElementById('wizard-input').value = '';
+      document.getElementById('wizard-table').value = 'imported_data';
+      document.getElementById('wizard-format').value = 'auto';
+      document.getElementById('wizard-preview-wrap').classList.add('d-none');
+      document.getElementById('wizard-preview-table').innerHTML = '';
+      document.getElementById('wizard-status').textContent = '';
+      document.getElementById('wizard-summary-badge').textContent = 'hazır';
+    }
+
+    async function runImportWizard() {
+      const parsed = previewImportWizard();
+      if (!parsed) return;
+      const status = document.getElementById('wizard-status');
+      const badge = document.getElementById('wizard-summary-badge');
+      const chunkSize = parseInt(document.getElementById('batch-chunk-size').value || '500', 10);
+      const colList = parsed.columns.join(', ');
+      const stmts = [`CREATE TABLE ${parsed.tableName} (${colList});`];
+      for (const row of parsed.rows) {
+        const vals = row.map(sqlLiteral).join(', ');
+        stmts.push(`INSERT INTO ${parsed.tableName} (${colList}) VALUES (${vals});`);
+      }
+      const t0 = performance.now();
+      let done = 0, failed = 0;
+      for (let i = 0; i < stmts.length; i += chunkSize) {
+        const chunk = stmts.slice(i, i + chunkSize).join('\n');
+        const r = await fetch('/api/batch', { method: 'POST', body: chunk });
+        const d = await r.json();
+        done += Math.min(chunkSize, stmts.length - i);
+        if (!d.ok) failed++;
+        const sec = Math.max((performance.now() - t0) / 1000, 0.001);
+        status.textContent = `${done}/${stmts.length} komut • ${sec.toFixed(2)}s`;
+      }
+      badge.textContent = failed === 0 ? `tamamlandı (${parsed.rows.length} satır)` : `hata (${failed} batch)`;
+      showToast(failed === 0, `${parsed.tableName} tablosuna ${parsed.rows.length} satır aktarıldı (${failed} hatalı batch).`);
+      await refreshAll();
+      if (failed === 0) selectTable(parsed.tableName);
     }
 
     async function explainSelectedTable() {
@@ -1925,8 +2502,19 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       } else if (act === 'load-history') {
         const h = historyItems[Number(target.dataset.idx)];
         if (h !== undefined) document.getElementById('sql-input').value = h;
+      } else if (act === 'wizard-preview') {
+        previewImportWizard();
+      } else if (act === 'wizard-import') {
+        runImportWizard();
+      } else if (act === 'wizard-clear') {
+        clearImportWizard();
       }
     });
+
+    const wizardFileEl = document.getElementById('wizard-file');
+    if (wizardFileEl) {
+      wizardFileEl.addEventListener('change', e => loadWizardFile(e.target));
+    }
 
     initTheme();
     loadSettingsFromDb();
@@ -2087,6 +2675,7 @@ fn handle_http(
     rate_map: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     replica_peers: Arc<Vec<String>>,
     workers: usize,
+    cdc: Arc<CdcBroadcaster>,
 ) {
     const MAX_BODY_SIZE: usize = 1_048_576;
     const MAX_HEADER_SIZE: usize = 65_536;
@@ -2302,6 +2891,45 @@ fn handle_http(
                             body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
+                }
+            }
+        }
+
+        if method == "GET" && path == "/api/stream" {
+            let query_since = parts[1]
+                .split_once('?')
+                .and_then(|(_, q)| {
+                    q.split('&')
+                        .find_map(|kv| kv.strip_prefix("since="))
+                        .and_then(|v| v.parse::<u64>().ok())
+                });
+            let header_since = get_header_value(&head_part, "last-event-id")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let mut last_id = query_since.or(header_since).unwrap_or(0);
+
+            let sse_head = format!(
+                "HTTP/1.1 200 OK\r\n{}Content-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n",
+                cors
+            );
+            if stream.write_all(sse_head.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+            loop {
+                let events = cdc.wait_for_events(last_id, Duration::from_secs(15));
+                if events.is_empty() {
+                    if stream.write_all(b": keep-alive\n\n").is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                } else {
+                    for ev in events {
+                        last_id = ev.id;
+                        if stream.write_all(ev.to_sse().as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                    if stream.flush().is_err() {
                         return;
                     }
                 }
@@ -2565,6 +3193,9 @@ fn handle_http(
             )
         } else if method == "POST" && path == "/api/replicate" {
             let res = engine.execute_batch_in_session(&body_part, http_session_id);
+            if res.ok {
+                cdc.publish_sql(&body_part, &res.message);
+            }
             ("200 OK", "application/json", result_to_json(&res))
         } else if method == "POST" && path == "/api/batch" {
             let stmt_count = body_part
@@ -2574,6 +3205,7 @@ fn handle_http(
             let res = engine.execute_batch_in_session(&body_part, http_session_id);
             if res.ok {
                 replicate_to_peers(&replica_peers, &body_part);
+                cdc.publish_sql(&body_part, &res.message);
             }
             let secs = (res.elapsed_us as f64) / 1_000_000.0;
             let ops_per_sec = if secs > 0.0 {
@@ -2915,6 +3547,7 @@ fn handle_http(
             let res = engine.execute_batch_in_session(&body_part, http_session_id);
             if res.ok {
                 replicate_to_peers(&replica_peers, &body_part);
+                cdc.publish_sql(&body_part, &res.message);
             }
             ("200 OK", "application/json", result_to_json(&res))
         } else {
@@ -2962,7 +3595,12 @@ fn read_bounded_line<R: BufRead>(
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: Arc<Vec<String>>) {
+fn handle_tcp_client(
+    stream: TcpStream,
+    engine: Arc<LunaEngine>,
+    replica_peers: Arc<Vec<String>>,
+    cdc: Arc<CdcBroadcaster>,
+) {
     let idle_secs = std::env::var("LUNA_TCP_IDLE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -3015,6 +3653,7 @@ fn handle_tcp_client(stream: TcpStream, engine: Arc<LunaEngine>, replica_peers: 
                 let res = engine.execute_batch_in_session(sql, session_id);
                 if res.ok {
                     replicate_to_peers(&replica_peers, sql);
+                    cdc.publish_sql(sql, &res.message);
                 }
                 let json = result_to_json(&res);
                 let _ = writeln!(writer, "{}", json);
@@ -3030,6 +3669,7 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "luna.db".to_string());
     let engine = Arc::new(LunaEngine::open(&db_path).expect("Failed to open database"));
+    let cdc = Arc::new(CdcBroadcaster::new(512));
 
     let workers = std::env::var("LUNA_WORKERS")
         .ok()
@@ -3101,6 +3741,7 @@ fn main() {
     let web_engine = Arc::clone(&engine);
     let web_pool = Arc::clone(&http_pool);
     let web_peers = Arc::clone(&replica_peers);
+    let web_cdc = Arc::clone(&cdc);
     let web_db_path = db_path.clone();
     let rate_map = Arc::new(Mutex::new(HashMap::<String, (u32, Instant)>::new()));
     let web_bind = format!("{}:7432", bind_host);
@@ -3114,8 +3755,9 @@ fn main() {
             let eng = Arc::clone(&web_engine);
             let rm = Arc::clone(&rate_map);
             let peers = Arc::clone(&web_peers);
+            let cdc_h = Arc::clone(&web_cdc);
             let dbp = web_db_path.clone();
-            web_pool.execute(move || handle_http(stream, eng, dbp, rm, peers, workers));
+            web_pool.execute(move || handle_http(stream, eng, dbp, rm, peers, workers, cdc_h));
         }
     });
 
@@ -3128,7 +3770,8 @@ fn main() {
     for stream in tcp_listener.incoming().flatten() {
         let eng = Arc::clone(&engine);
         let peers = Arc::clone(&replica_peers);
-        tcp_pool.execute(move || handle_tcp_client(stream, eng, peers));
+        let cdc_t = Arc::clone(&cdc);
+        tcp_pool.execute(move || handle_tcp_client(stream, eng, peers, cdc_t));
     }
 }
 
@@ -3304,6 +3947,31 @@ mod tests {
     }
 
     #[test]
+    fn test_web_studio_import_wizard_html_and_xss_safety() {
+        assert!(WEB_HTML.contains("id=\"import-wizard-card\""));
+        assert!(WEB_HTML.contains("id=\"wizard-file\""));
+        assert!(WEB_HTML.contains("id=\"wizard-table\""));
+        assert!(WEB_HTML.contains("id=\"wizard-format\""));
+        assert!(WEB_HTML.contains("id=\"wizard-input\""));
+        assert!(WEB_HTML.contains("id=\"wizard-preview-table\""));
+        assert!(WEB_HTML.contains("data-action=\"wizard-preview\""));
+        assert!(WEB_HTML.contains("data-action=\"wizard-import\""));
+        assert!(WEB_HTML.contains("data-action=\"wizard-clear\""));
+        assert!(WEB_HTML.contains("function sanitizeSqlIdent("));
+        assert!(WEB_HTML.contains("function parseCsvText("));
+        assert!(WEB_HTML.contains("function parseWizardData("));
+        assert!(WEB_HTML.contains("function previewImportWizard("));
+        assert!(WEB_HTML.contains("async function runImportWizard("));
+        assert!(WEB_HTML.contains("parsed.rows.slice(0, 5)"));
+        assert!(WEB_HTML.contains("CREATE TABLE ${parsed.tableName}"));
+        assert!(WEB_HTML.contains("INSERT INTO ${parsed.tableName}"));
+        // Ensure no inline onclick handlers were introduced for the wizard
+        assert!(!WEB_HTML.contains("onclick=\"previewImportWizard("));
+        assert!(!WEB_HTML.contains("onclick=\"runImportWizard("));
+        assert!(!WEB_HTML.contains("onclick=\"clearImportWizard("));
+    }
+
+    #[test]
     fn test_security_http_smuggling_origin_csrf_and_json_escape() {
         assert!(
             parse_content_length_strict("POST /api/query HTTP/1.1\r\nContent-Length: 10").is_ok()
@@ -3334,5 +4002,134 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secrex"));
         assert!(!constant_time_eq(b"secret", b"short"));
+    }
+
+    #[test]
+    fn test_cdc_broadcaster_ring_buffer_and_pubsub() {
+        let ops = extract_cdc_ops(
+            "SELECT * FROM users; INSERT INTO users (id, name) VALUES (1, 'a'); UPDATE users SET name='b' WHERE id=1; DELETE FROM users WHERE id=1;",
+        );
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].0, "INSERT");
+        assert_eq!(ops[0].1, "users");
+        assert_eq!(ops[1].0, "UPDATE");
+        assert_eq!(ops[1].1, "users");
+        assert_eq!(ops[2].0, "DELETE");
+        assert_eq!(ops[2].1, "users");
+
+        let cdc = Arc::new(CdcBroadcaster::new(2));
+        let e1 = cdc.publish("INSERT", "t1", "INSERT INTO t1 VALUES (1)", "ok");
+        let e2 = cdc.publish("UPDATE", "t1", "UPDATE t1 SET a=2", "ok");
+        let e3 = cdc.publish("DELETE", "t1", "DELETE FROM t1", "ok");
+        assert_eq!(e1.id, 1);
+        assert_eq!(e2.id, 2);
+        assert_eq!(e3.id, 3);
+        // Ring buffer capacity is 2 -> e1 evicted, e2 and e3 remain
+        let all = cdc.events_since(0);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, 2);
+        assert_eq!(all[1].id, 3);
+
+        // Pub-sub wakeup across threads
+        let cdc_pub = Arc::clone(&cdc);
+        let pub_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            cdc_pub.publish_sql("INSERT INTO orders VALUES (42);", "1 row inserted");
+        });
+        let received = cdc.wait_for_events(3, Duration::from_secs(2));
+        pub_handle.join().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].id, 4);
+        assert_eq!(received[0].op, "INSERT");
+        assert_eq!(received[0].table, "orders");
+        let sse = received[0].to_sse();
+        assert!(sse.starts_with("id: 4\nevent: cdc\ndata: "));
+        assert!(sse.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn test_cdc_sse_http_stream_endpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "luna_cdc_sse_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("cdc.db").to_string_lossy().to_string();
+        let engine = Arc::new(LunaEngine::open(&db_path).unwrap());
+        let cdc = Arc::new(CdcBroadcaster::new(64));
+        let rate_map = Arc::new(Mutex::new(HashMap::<String, (u32, Instant)>::new()));
+        let peers = Arc::new(Vec::<String>::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_engine = Arc::clone(&engine);
+        let srv_cdc = Arc::clone(&cdc);
+        let srv_db_path = db_path.clone();
+        let srv = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_http(stream, srv_engine, srv_db_path, rate_map, peers, 4, srv_cdc);
+            }
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        client.flush().unwrap();
+
+        // Publish an event shortly after connecting
+        let cdc_pub = Arc::clone(&cdc);
+        let pub_t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            cdc_pub.publish_sql("INSERT INTO items VALUES (1, 'luna');", "1 row inserted");
+        });
+
+        let mut buf = vec![0u8; 4096];
+        let mut collected = String::new();
+        for _ in 0..8 {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if collected.contains("event: cdc") && collected.contains("\"table\":\"items\"")
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        drop(client);
+        pub_t.join().unwrap();
+        // Wake server loop if still waiting so thread exits cleanly
+        cdc.publish("DELETE", "items", "DELETE FROM items", "ok");
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(collected.contains("HTTP/1.1 200 OK"));
+        assert!(collected.contains("Content-Type: text/event-stream"));
+        assert!(collected.contains(": connected"));
+        assert!(collected.contains("event: cdc"));
+        assert!(collected.contains("\"op\":\"INSERT\""));
+        assert!(collected.contains("\"table\":\"items\""));
+    }
+
+    #[test]
+    fn test_web_studio_pro_cdc_live_tail_html() {
+        assert!(WEB_HTML.contains("data-tab=\"stream\""));
+        assert!(WEB_HTML.contains("Canlı Akış"));
+        assert!(WEB_HTML.contains("id=\"pane-stream\""));
+        assert!(WEB_HTML.contains("id=\"cdc-feed-body\""));
+        assert!(WEB_HTML.contains("/api/stream"));
+        assert!(WEB_HTML.contains("startCdcStream"));
+        assert!(WEB_HTML.contains("stopCdcStream"));
+        assert!(WEB_HTML.contains("renderCdcFeed"));
     }
 }
