@@ -3240,6 +3240,32 @@ impl LunaEngine {
         Ok(engine)
     }
 
+    fn new_staging(&self) -> Self {
+        Self {
+            db_path: self.db_path.clone(),
+            wal_path: self.wal_path.clone(),
+            // Empty lock_path so Drop does not remove the live engine's lock file.
+            lock_path: PathBuf::new(),
+            tables: Arc::new(RwLock::new(HashMap::new())),
+            views: Arc::new(RwLock::new(HashMap::new())),
+            secondary_indexes: Arc::new(RwLock::new(HashMap::new())),
+            vector_indexes: Arc::new(RwLock::new(HashMap::new())),
+            fts_indexes: Arc::new(RwLock::new(HashMap::new())),
+            prepared_stmts: Arc::new(RwLock::new(HashMap::new())),
+            query_cache: Arc::new(Mutex::new(QueryCache::default())),
+            tx_state: Arc::new(Mutex::new(TransactionState::default())),
+            mvcc_state: Arc::new(RwLock::new(MvccState::default())),
+            wal_lock: Arc::new(Mutex::new(())),
+            last_wal_sync: Arc::new(Mutex::new(None)),
+            last_wal_sync_error: Arc::new(Mutex::new(None)),
+            group_commit_scheduled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            history: Arc::new(Mutex::new(Vec::new())),
+            oltp_queries: AtomicU64::new(0),
+            olap_queries: AtomicU64::new(0),
+            wal_writes: AtomicU64::new(0),
+        }
+    }
+
     pub fn get_history(&self) -> Vec<QueryLogEntry> {
         self.history
             .lock()
@@ -6688,6 +6714,249 @@ impl LunaEngine {
                     };
                 }
             }
+        }
+
+        if upper.starts_with("RESTORE ") {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let target = trimmed[8..].trim().trim_matches('\'').trim_matches('"');
+            if target.is_empty() || target.contains("..") || target.chars().any(|c| c.is_control())
+            {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Invalid restore path.".into(),
+                };
+            }
+            if self
+                .tx_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active
+            {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Cannot RESTORE inside an active transaction.".into(),
+                };
+            }
+            let db_dir_raw = self
+                .db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let allowed_dir =
+                std::fs::canonicalize(db_dir_raw).unwrap_or_else(|_| db_dir_raw.to_path_buf());
+            let target_path = Path::new(target);
+            let resolved_target = if target_path.is_absolute() {
+                target_path.to_path_buf()
+            } else {
+                allowed_dir.join(target_path)
+            };
+            let target_parent_ok = resolved_target
+                .parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .map(|p| p == allowed_dir)
+                .unwrap_or(false);
+            let meta = match std::fs::symlink_metadata(&resolved_target) {
+                Ok(m) => m,
+                Err(_) if !target_parent_ok || resolved_target.file_name().is_none() => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "Invalid restore path: must be a non-symlink file inside the database directory.".into(),
+                    };
+                }
+                Err(e) => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Restore failed: cannot read '{}': {}", target, e),
+                    };
+                }
+            };
+            let is_symlink = meta.file_type().is_symlink();
+            if !target_parent_ok
+                || is_symlink
+                || !meta.is_file()
+                || resolved_target.file_name().is_none()
+            {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Invalid restore path: must be a non-symlink file inside the database directory.".into(),
+                };
+            }
+            let raw_content = match std::fs::read_to_string(&resolved_target) {
+                Ok(s) => s,
+                Err(e) => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Restore I/O failed: {}", e),
+                    };
+                }
+            };
+            let staging = self.new_staging();
+            let db_key = std::env::var("LUNA_DB_KEY").ok().filter(|k| !k.is_empty());
+            for (line_no, line) in raw_content.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let decoded = match decode_wal_line(t, db_key.as_deref()) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLAP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!(
+                                "Restore validation failed at line {}: {}",
+                                line_no + 1,
+                                e
+                            ),
+                        };
+                    }
+                };
+                let res = staging.execute_internal(&decoded, false);
+                if !res.ok {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!(
+                            "Restore replay failed at line {}: {}",
+                            line_no + 1,
+                            res.message
+                        ),
+                    };
+                }
+            }
+            let _guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let tmp_wal = PathBuf::from(format!("{}.restore.tmp", self.wal_path.display()));
+            match open_secure_file(&tmp_wal, false, true) {
+                Ok(mut f) => {
+                    if let Err(e) = f
+                        .write_all(raw_content.as_bytes())
+                        .and_then(|_| f.sync_data())
+                    {
+                        let _ = std::fs::remove_file(&tmp_wal);
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLAP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!("Restore WAL write failed: {}", e),
+                        };
+                    }
+                }
+                Err(e) => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Restore WAL temp file failed: {}", e),
+                    };
+                }
+            }
+            if let Err(e) = std::fs::rename(&tmp_wal, &self.wal_path) {
+                let _ = std::fs::remove_file(&tmp_wal);
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Restore WAL rename failed: {}", e),
+                };
+            }
+            // Remove stale pager snapshot if present so subsequent pager ops reflect restored state.
+            let pages_path = PathBuf::from(format!("{}.pages", self.wal_path.display()));
+            let _ = std::fs::remove_file(&pages_path);
+
+            // Atomically swap in-memory state from validated staging engine.
+            {
+                let mut dst = self.tables.write().unwrap_or_else(|e| e.into_inner());
+                let mut src = staging.tables.write().unwrap_or_else(|e| e.into_inner());
+                *dst = std::mem::take(&mut *src);
+            }
+            {
+                let mut dst = self.views.write().unwrap_or_else(|e| e.into_inner());
+                let mut src = staging.views.write().unwrap_or_else(|e| e.into_inner());
+                *dst = std::mem::take(&mut *src);
+            }
+            {
+                let mut dst = self
+                    .secondary_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut src = staging
+                    .secondary_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *dst = std::mem::take(&mut *src);
+            }
+            {
+                let mut dst = self
+                    .vector_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut src = staging
+                    .vector_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *dst = std::mem::take(&mut *src);
+            }
+            {
+                let mut dst = self.fts_indexes.write().unwrap_or_else(|e| e.into_inner());
+                let mut src = staging
+                    .fts_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *dst = std::mem::take(&mut *src);
+            }
+            drop(_guard);
+            self.record_mvcc_version();
+
+            let tables_guard = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let table_count = tables_guard.len();
+            let row_count: usize = tables_guard.values().map(|t| t.rows.len()).sum();
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!(
+                    "Restored from '{}' ({} tables, {} rows).",
+                    target, table_count, row_count
+                ),
+            };
         }
 
         if upper.starts_with("CREATE INDEX ")

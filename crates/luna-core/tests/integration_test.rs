@@ -1817,3 +1817,115 @@ fn test_default_and_check_constraints_with_compact_wal() {
         .message
         .contains("CHECK constraint failed"));
 }
+
+#[test]
+fn test_live_restore_replaces_state_wal_and_records_mvcc_version() {
+    let tmp = TempDb::new("luna_live_restore_ok");
+    let bak_name = format!("luna_restore_snap_{}.bak", std::process::id());
+    let bak_path = tmp.db.parent().unwrap().join(&bak_name);
+
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+        assert!(eng.execute("CREATE TABLE accounts (name, balance)").ok);
+        assert!(eng.execute("INSERT INTO accounts VALUES ('alice', '100')").ok);
+        assert!(eng.execute("INSERT INTO accounts VALUES ('bob', '200')").ok);
+
+        let b = eng.execute(&format!("BACKUP '{}'", bak_name));
+        assert!(b.ok, "BACKUP failed: {}", b.message);
+
+        // Mutate state after backup
+        assert!(eng.execute("INSERT INTO accounts VALUES ('charlie', '300')").ok);
+        assert!(eng.execute("CREATE TABLE extra (v)").ok);
+        assert!(eng.execute("INSERT INTO extra VALUES ('temp')").ok);
+        assert_eq!(eng.execute("SELECT COUNT(*) FROM accounts").rows[0][0], "3");
+
+        let versions_before = eng.execute("SHOW VERSIONS");
+        assert!(versions_before.ok);
+        let pre_restore_ver = versions_before.rows.last().unwrap()[0]
+            .parse::<u64>()
+            .unwrap();
+
+        // Live RESTORE from backup
+        let r = eng.execute(&format!("RESTORE '{}'", bak_name));
+        assert!(r.ok, "RESTORE failed: {}", r.message);
+
+        // In-memory state must match backup (2 rows in accounts, no 'extra' table)
+        assert_eq!(eng.execute("SELECT COUNT(*) FROM accounts").rows[0][0], "2");
+        assert!(!eng.execute("SELECT * FROM extra").ok);
+
+        // A new MVCC version must have been recorded
+        let versions_after = eng.execute("SHOW VERSIONS");
+        assert!(versions_after.ok);
+        let post_restore_ver = versions_after.rows.last().unwrap()[0]
+            .parse::<u64>()
+            .unwrap();
+        assert!(
+            post_restore_ver > pre_restore_ver,
+            "RESTORE must increment MVCC version ({} -> {})",
+            pre_restore_ver,
+            post_restore_ver
+        );
+
+        // Time-travel to pre-restore version still sees 3 rows
+        let tt = eng.execute(&format!(
+            "SELECT COUNT(*) FROM accounts AS OF VERSION {}",
+            pre_restore_ver
+        ));
+        assert!(tt.ok, "AS OF VERSION failed: {}", tt.message);
+        assert_eq!(tt.rows[0][0], "3");
+    }
+
+    // Reopen from disk to verify WAL was atomically replaced
+    let eng2 = LunaEngine::open(&tmp.db).expect("reopen after restore failed");
+    assert_eq!(eng2.execute("SELECT COUNT(*) FROM accounts").rows[0][0], "2");
+    assert!(!eng2.execute("SELECT * FROM extra").ok);
+
+    let _ = std::fs::remove_file(&bak_path);
+}
+
+#[test]
+fn test_live_restore_security_confinement_and_corrupt_backup_isolation() {
+    let tmp = TempDb::new("luna_live_restore_sec");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE items (name)").ok);
+    assert!(eng.execute("INSERT INTO items VALUES ('safe')").ok);
+
+    // 1. Reject paths outside DB dir and path traversal
+    assert!(!eng.execute("RESTORE '/etc/passwd'").ok);
+    assert!(!eng.execute("RESTORE '../escape.bak'").ok);
+    assert!(!eng.execute("RESTORE ''").ok);
+
+    // 2. Reject symlinks even inside DB dir
+    let valid_name = format!("luna_restore_valid_{}.bak", std::process::id());
+    let valid_path = tmp.db.parent().unwrap().join(&valid_name);
+    assert!(eng.execute(&format!("BACKUP '{}'", valid_name)).ok);
+
+    #[cfg(unix)]
+    {
+        let sym_name = format!("luna_restore_sym_{}.bak", std::process::id());
+        let sym_path = tmp.db.parent().unwrap().join(&sym_name);
+        let _ = std::fs::remove_file(&sym_path);
+        std::os::unix::fs::symlink(&valid_path, &sym_path).expect("symlink failed");
+        let r_sym = eng.execute(&format!("RESTORE '{}'", sym_name));
+        assert!(!r_sym.ok, "RESTORE via symlink must be rejected");
+        let _ = std::fs::remove_file(&sym_path);
+    }
+
+    // 3. Reject RESTORE inside an active transaction
+    assert!(eng.execute("BEGIN").ok);
+    let r_tx = eng.execute(&format!("RESTORE '{}'", valid_name));
+    assert!(!r_tx.ok, "RESTORE inside active transaction must be rejected");
+    assert!(eng.execute("ROLLBACK").ok);
+
+    // 4. Corrupt backup must fail validation without mutating live state
+    let corrupt_name = format!("luna_restore_corrupt_{}.bak", std::process::id());
+    let corrupt_path = tmp.db.parent().unwrap().join(&corrupt_name);
+    std::fs::write(&corrupt_path, "@CHK=deadbeef INSERT INTO items VALUES ('evil')\n")
+        .expect("write corrupt backup failed");
+    let r_corrupt = eng.execute(&format!("RESTORE '{}'", corrupt_name));
+    assert!(!r_corrupt.ok, "corrupt backup must be rejected");
+    assert_eq!(eng.execute("SELECT name FROM items").rows, vec![vec!["safe"]]);
+
+    let _ = std::fs::remove_file(&valid_path);
+    let _ = std::fs::remove_file(&corrupt_path);
+}
