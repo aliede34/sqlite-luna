@@ -1,3 +1,4 @@
+pub mod datetime;
 pub mod pager;
 
 use std::cmp::Reverse;
@@ -857,6 +858,10 @@ enum ScalarExpr {
     Substr(Box<ScalarExpr>, usize, Option<usize>),
     Coalesce(Vec<ScalarExpr>),
     Concat(Vec<ScalarExpr>),
+    Now,
+    UnixEpoch,
+    DateAdd(Box<ScalarExpr>, Box<ScalarExpr>),
+    DateDiff(Box<ScalarExpr>, Box<ScalarExpr>),
     Case {
         branches: Vec<(WhereExpr, ScalarExpr)>,
         else_expr: Option<Box<ScalarExpr>>,
@@ -1061,6 +1066,28 @@ fn parse_scalar_expr_depth(
                     }
                     return Ok((ScalarExpr::Concat(parsed), s.to_string()));
                 }
+                "NOW" if args.is_empty() => {
+                    return Ok((ScalarExpr::Now, s.to_string()));
+                }
+                "UNIX_EPOCH" if args.is_empty() => {
+                    return Ok((ScalarExpr::UnixEpoch, s.to_string()));
+                }
+                "DATE_ADD" if args.len() == 2 => {
+                    let (ts, _) = parse_scalar_expr_depth(&args[0], table, resolver, depth + 1)?;
+                    let (secs, _) = parse_scalar_expr_depth(&args[1], table, resolver, depth + 1)?;
+                    return Ok((
+                        ScalarExpr::DateAdd(Box::new(ts), Box::new(secs)),
+                        s.to_string(),
+                    ));
+                }
+                "DATE_DIFF" if args.len() == 2 => {
+                    let (t1, _) = parse_scalar_expr_depth(&args[0], table, resolver, depth + 1)?;
+                    let (t2, _) = parse_scalar_expr_depth(&args[1], table, resolver, depth + 1)?;
+                    return Ok((
+                        ScalarExpr::DateDiff(Box::new(t1), Box::new(t2)),
+                        s.to_string(),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1144,6 +1171,18 @@ fn eval_scalar_expr(expr: &ScalarExpr, id: u64, row: &[String]) -> String {
                 out.push_str(&eval_scalar_expr(a, id, row));
             }
             out
+        }
+        ScalarExpr::Now => datetime::now_iso8601(),
+        ScalarExpr::UnixEpoch => datetime::unix_epoch_secs(),
+        ScalarExpr::DateAdd(ts, secs) => {
+            let ts_val = eval_scalar_expr(ts, id, row);
+            let secs_val = eval_scalar_expr(secs, id, row);
+            datetime::date_add(&ts_val, &secs_val)
+        }
+        ScalarExpr::DateDiff(t1, t2) => {
+            let v1 = eval_scalar_expr(t1, id, row);
+            let v2 = eval_scalar_expr(t2, id, row);
+            datetime::date_diff(&v1, &v2)
         }
         ScalarExpr::Case {
             branches,
