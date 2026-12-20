@@ -1,4 +1,5 @@
 pub mod pager;
+pub mod rbac;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -2435,6 +2436,7 @@ pub struct LunaEngine {
     oltp_queries: AtomicU64,
     olap_queries: AtomicU64,
     wal_writes: AtomicU64,
+    rbac_tokens: Arc<RwLock<rbac::TokenStore>>,
 }
 
 impl Drop for LunaEngine {
@@ -2606,6 +2608,7 @@ impl LunaEngine {
             oltp_queries: AtomicU64::new(0),
             olap_queries: AtomicU64::new(0),
             wal_writes: AtomicU64::new(0),
+            rbac_tokens: Arc::new(RwLock::new(rbac::TokenStore::new())),
         };
         engine.replay_wal()?;
         Ok(engine)
@@ -2948,6 +2951,46 @@ impl LunaEngine {
         let prev = CURRENT_SESSION_ID.with(|c| c.replace(Some(session_id)));
         let _guard = SessionGuard(prev);
         self.execute_batch(sql_batch)
+    }
+
+    pub fn authenticate_token(&self, raw_token: &str) -> Option<rbac::Role> {
+        self.rbac_tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .role_for_token(raw_token)
+    }
+
+    pub fn execute_as_role(&self, sql: &str, role: rbac::Role) -> QueryResult {
+        let start = Instant::now();
+        if !rbac::can_execute_sql(role, sql) {
+            return QueryResult {
+                ok: false,
+                engine_core: "RBAC-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!(
+                    "Permission denied: role '{}' is not allowed to execute this statement.",
+                    role.as_str()
+                ),
+            };
+        }
+        self.execute(sql)
+    }
+
+    pub fn execute_with_token(&self, sql: &str, raw_token: &str) -> QueryResult {
+        let start = Instant::now();
+        match self.authenticate_token(raw_token) {
+            Some(role) => self.execute_as_role(sql, role),
+            None => QueryResult {
+                ok: false,
+                engine_core: "RBAC-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: "Authentication failed: invalid or revoked token.".to_string(),
+            },
+        }
     }
 
     pub fn execute(&self, sql: &str) -> QueryResult {
@@ -4385,6 +4428,27 @@ impl LunaEngine {
         };
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
+
+        if let Some(parsed) = rbac::parse_rbac_command(trimmed) {
+            let (ok, columns, rows, message) = match parsed {
+                Ok(cmd) => {
+                    let mut store = self
+                        .rbac_tokens
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    rbac::execute_rbac_command(&mut store, cmd)
+                }
+                Err(e) => (false, vec![], vec![], e),
+            };
+            return QueryResult {
+                ok,
+                engine_core: "RBAC-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns,
+                rows,
+                message,
+            };
+        }
 
         if upper.starts_with("WITH ") {
             let rest = trimmed[5..].trim();
