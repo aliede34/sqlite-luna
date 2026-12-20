@@ -2062,4 +2062,3 @@ fn test_live_restore_replaces_triggers() {
 
     let _ = std::fs::remove_file(&bak_path);
 }
-

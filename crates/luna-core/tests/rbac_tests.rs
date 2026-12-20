@@ -131,7 +131,11 @@ fn test_rbac_prepared_statement_enforcement() {
 
     // Even if admin prepares a DDL statement, ReadWrite must not be able to EXECUTE it
     let r = engine.execute_with_token("PREPARE admin_drop AS DROP TABLE items", &admin_token);
-    assert!(r.ok, "admin prepare DROP TABLE should succeed: {}", r.message);
+    assert!(
+        r.ok,
+        "admin prepare DROP TABLE should succeed: {}",
+        r.message
+    );
 
     let r = engine.execute_with_token("EXECUTE admin_drop", &rw_token);
     assert!(!r.ok, "rw execute admin-prepared DROP TABLE must be denied");
@@ -161,11 +165,14 @@ fn test_rbac_prepared_statement_enforcement() {
 
     // Admin can still execute the admin-prepared DDL statement
     let r = engine.execute_with_token("EXECUTE admin_drop", &admin_token);
-    assert!(r.ok, "admin execute DROP TABLE should succeed: {}", r.message);
+    assert!(
+        r.ok,
+        "admin execute DROP TABLE should succeed: {}",
+        r.message
+    );
 
     drop(engine);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}.wal", path.display()));
     let _ = std::fs::remove_file(format!("{}.wal.pages", path.display()));
 }
-
