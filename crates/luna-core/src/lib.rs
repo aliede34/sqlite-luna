@@ -161,10 +161,20 @@ fn split_sql_statements(raw: &str) -> Vec<String> {
             }
             ';' if !in_sq && !in_dq && depth_br == 0 && depth_brace == 0 => {
                 let t = cur.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
+                let upper_t = t.to_ascii_uppercase();
+                let in_incomplete_trigger = upper_t.starts_with("CREATE TRIGGER ")
+                    && !upper_t.ends_with(" END")
+                    && !upper_t.ends_with(";END")
+                    && !upper_t.ends_with("\nEND")
+                    && !upper_t.ends_with("\tEND");
+                if in_incomplete_trigger {
+                    cur.push(ch);
+                } else {
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                    cur.clear();
                 }
-                cur.clear();
             }
             _ => cur.push(ch),
         }
@@ -2596,10 +2606,36 @@ pub struct QueryLogEntry {
 
 const MAX_MVCC_VERSIONS: usize = 64;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl TriggerEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TriggerEvent::Insert => "INSERT",
+            TriggerEvent::Update => "UPDATE",
+            TriggerEvent::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TriggerDef {
+    pub name: String,
+    pub event: TriggerEvent,
+    pub table_name: String,
+    pub body_sql: String,
+}
+
 #[derive(Debug, Clone)]
 struct EngineSnapshot {
     tables: HashMap<String, Arc<Table>>,
     views: HashMap<String, String>,
+    triggers: HashMap<String, TriggerDef>,
     secondary_indexes: HashMap<String, SecondaryIndex>,
     vector_indexes: HashMap<String, HnswIndex>,
     fts_indexes: HashMap<String, FtsIndex>,
@@ -2610,6 +2646,7 @@ const MAX_EXEC_DEPTH: usize = 8;
 thread_local! {
     static CURRENT_SESSION_ID: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static EXEC_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPLAYING_WAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ACTIVE_CTES: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
 }
 
@@ -2759,6 +2796,7 @@ pub struct LunaEngine {
     lock_path: PathBuf,
     tables: Arc<RwLock<HashMap<String, Arc<Table>>>>,
     views: Arc<RwLock<HashMap<String, String>>>,
+    triggers: Arc<RwLock<HashMap<String, TriggerDef>>>,
     secondary_indexes: Arc<RwLock<HashMap<String, SecondaryIndex>>>,
     vector_indexes: Arc<RwLock<HashMap<String, HnswIndex>>>,
     fts_indexes: Arc<RwLock<HashMap<String, FtsIndex>>>,
@@ -3167,6 +3205,7 @@ impl LunaEngine {
             lock_path,
             tables: Arc::new(RwLock::new(HashMap::new())),
             views: Arc::new(RwLock::new(HashMap::new())),
+            triggers: Arc::new(RwLock::new(HashMap::new())),
             secondary_indexes: Arc::new(RwLock::new(HashMap::new())),
             vector_indexes: Arc::new(RwLock::new(HashMap::new())),
             fts_indexes: Arc::new(RwLock::new(HashMap::new())),
@@ -3185,7 +3224,16 @@ impl LunaEngine {
             wal_writes: AtomicU64::new(0),
             rbac_tokens: Arc::new(RwLock::new(rbac::TokenStore::new())),
         };
+        struct ReplayGuard;
+        impl Drop for ReplayGuard {
+            fn drop(&mut self) {
+                REPLAYING_WAL.with(|r| r.set(false));
+            }
+        }
+        REPLAYING_WAL.with(|r| r.set(true));
+        let _replay_guard = ReplayGuard;
         engine.replay_wal()?;
+        drop(_replay_guard);
         Ok(engine)
     }
 
@@ -3733,7 +3781,19 @@ impl LunaEngine {
                 }
             }
 
-            if is_exec_stmt && !wal_stmts.is_empty() {
+            let has_triggers = !self
+                .triggers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            let is_dml_with_triggers = has_triggers
+                && (u.starts_with("INSERT ")
+                    || u.starts_with("@ID=")
+                    || u.starts_with("UPDATE ")
+                    || u.starts_with("DELETE "));
+            let flush_and_write_wal = is_exec_stmt || is_dml_with_triggers;
+
+            if flush_and_write_wal && !wal_stmts.is_empty() {
                 if let Err(wal_err) = self.append_wal_batch(&wal_stmts) {
                     let err_res = QueryResult {
                         ok: false,
@@ -3750,10 +3810,10 @@ impl LunaEngine {
                 self.record_mvcc_version();
             }
 
-            let r = self.execute_internal(stmt, is_exec_stmt);
+            let r = self.execute_internal(stmt, flush_and_write_wal);
             if r.ok {
                 ok_count += 1;
-                if is_wal_stmt {
+                if is_wal_stmt && !flush_and_write_wal {
                     let in_tx = {
                         let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
                         if tx.active {
@@ -3831,6 +3891,7 @@ impl LunaEngine {
     fn build_wal_dump(&self) -> String {
         let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
         let views = self.views.read().unwrap_or_else(|e| e.into_inner());
+        let triggers = self.triggers.read().unwrap_or_else(|e| e.into_inner());
         let sec = self
             .secondary_indexes
             .read()
@@ -3929,6 +3990,24 @@ impl LunaEngine {
         }
         for (vname, vsql) in views.iter() {
             let line = format!("CREATE VIEW {} AS {}", vname, vsql);
+            buf.push_str(&encode_wal_line(&line, db_key.as_deref()));
+            buf.push('\n');
+        }
+        let mut sorted_triggers: Vec<&TriggerDef> = triggers.values().collect();
+        sorted_triggers.sort_by(|a, b| a.name.cmp(&b.name));
+        for trig in sorted_triggers {
+            let clean_body = trig
+                .body_sql
+                .trim_end_matches(';')
+                .trim()
+                .replace(['\r', '\n'], " ");
+            let line = format!(
+                "CREATE TRIGGER {} AFTER {} ON {} BEGIN {}; END",
+                trig.name,
+                trig.event.as_str(),
+                trig.table_name,
+                clean_body
+            );
             buf.push_str(&encode_wal_line(&line, db_key.as_deref()));
             buf.push('\n');
         }
@@ -5084,6 +5163,34 @@ impl LunaEngine {
         }
     }
 
+    fn fire_triggers(
+        &self,
+        table_name: &str,
+        event: TriggerEvent,
+        _write_wal: bool,
+    ) -> Result<(), String> {
+        if REPLAYING_WAL.with(|r| r.get()) {
+            return Ok(());
+        }
+        let matching: Vec<TriggerDef> = {
+            let triggers = self.triggers.read().unwrap_or_else(|e| e.into_inner());
+            let mut list: Vec<TriggerDef> = triggers
+                .values()
+                .filter(|t| t.event == event && t.table_name.eq_ignore_ascii_case(table_name))
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            list
+        };
+        for trig in matching {
+            let res = self.execute_internal(&trig.body_sql, true);
+            if !res.ok {
+                return Err(format!("Trigger '{}' failed: {}", trig.name, res.message));
+            }
+        }
+        Ok(())
+    }
+
     fn execute_internal(&self, sql: &str, write_wal: bool) -> QueryResult {
         let start = Instant::now();
         let _depth_guard = match ExecDepthGuard::enter() {
@@ -5567,6 +5674,11 @@ impl LunaEngine {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone(),
                 views: self.views.read().unwrap_or_else(|e| e.into_inner()).clone(),
+                triggers: self
+                    .triggers
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
                 secondary_indexes: self
                     .secondary_indexes
                     .read()
@@ -5634,6 +5746,7 @@ impl LunaEngine {
                 if let Some(s) = snap {
                     *self.tables.write().unwrap_or_else(|e| e.into_inner()) = s.tables;
                     *self.views.write().unwrap_or_else(|e| e.into_inner()) = s.views;
+                    *self.triggers.write().unwrap_or_else(|e| e.into_inner()) = s.triggers;
                     *self
                         .secondary_indexes
                         .write()
@@ -5699,6 +5812,7 @@ impl LunaEngine {
             if let Some(s) = snap {
                 *self.tables.write().unwrap_or_else(|e| e.into_inner()) = s.tables;
                 *self.views.write().unwrap_or_else(|e| e.into_inner()) = s.views;
+                *self.triggers.write().unwrap_or_else(|e| e.into_inner()) = s.triggers;
                 *self
                     .secondary_indexes
                     .write()
@@ -6934,6 +7048,235 @@ impl LunaEngine {
             };
         }
 
+        if upper.starts_with("CREATE TRIGGER ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let rest = trimmed[15..].trim();
+            let Some(begin_idx) = find_word_outside_quotes_and_parens(rest, "BEGIN") else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected BEGIN ... END in CREATE TRIGGER".into(),
+                };
+            };
+            let header = rest[..begin_idx].trim();
+            let after_begin = rest[begin_idx + 5..].trim().trim_end_matches(';').trim();
+            let after_begin_upper = after_begin.to_ascii_uppercase();
+            let has_end = after_begin_upper == "END"
+                || after_begin_upper.ends_with(" END")
+                || after_begin_upper.ends_with(";END")
+                || after_begin_upper.ends_with("\nEND")
+                || after_begin_upper.ends_with("\tEND");
+            if !has_end || after_begin.len() < 3 {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected END at end of CREATE TRIGGER".into(),
+                };
+            }
+            let body_sql = after_begin[..after_begin.len() - 3]
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .to_string();
+            let tokens: Vec<&str> = header.split_whitespace().collect();
+            if tokens.len() != 5
+                || !tokens[1].eq_ignore_ascii_case("AFTER")
+                || !tokens[3].eq_ignore_ascii_case("ON")
+                || body_sql.is_empty()
+            {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: CREATE TRIGGER <name> AFTER INSERT|UPDATE|DELETE ON <table> BEGIN <sql>; END".into(),
+                };
+            }
+            let trigger_name = tokens[0].to_string();
+            let event = match tokens[2].to_ascii_uppercase().as_str() {
+                "INSERT" => TriggerEvent::Insert,
+                "UPDATE" => TriggerEvent::Update,
+                "DELETE" => TriggerEvent::Delete,
+                _ => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!(
+                            "Syntax error: unsupported trigger event '{}' (expected INSERT, UPDATE, or DELETE)",
+                            tokens[2]
+                        ),
+                    };
+                }
+            };
+            let table_name = tokens[4].to_string();
+            if !is_valid_sql_identifier(&trigger_name) || !is_valid_sql_identifier(&table_name) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: invalid trigger or table identifier".into(),
+                };
+            }
+            if let Err(e) = self.ensure_can_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: e,
+                };
+            }
+            {
+                let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+                if !tables.contains_key(&table_name) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Table '{}' not found", table_name),
+                    };
+                }
+            }
+            {
+                let mut triggers = self.triggers.write().unwrap_or_else(|e| e.into_inner());
+                if triggers.contains_key(&trigger_name) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Trigger '{}' already exists", trigger_name),
+                    };
+                }
+                triggers.insert(
+                    trigger_name.clone(),
+                    TriggerDef {
+                        name: trigger_name.clone(),
+                        event,
+                        table_name,
+                        body_sql,
+                    },
+                );
+            }
+            let wal_sql = trimmed.replace(['\r', '\n'], " ");
+            if let Err(e) = self.commit_write(&wal_sql, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Trigger '{}' created.", trigger_name),
+            };
+        }
+
+        if upper.starts_with("DROP TRIGGER ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = self.ensure_can_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: e,
+                };
+            }
+            let rest = trimmed[13..].trim();
+            let (if_exists, trigger_name) = if rest.to_ascii_uppercase().starts_with("IF EXISTS ") {
+                (true, rest[10..].trim().to_string())
+            } else {
+                (false, rest.to_string())
+            };
+            let removed = self
+                .triggers
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&trigger_name)
+                .is_some();
+            if !removed && !if_exists {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Trigger '{}' not found", trigger_name),
+                };
+            }
+            if removed {
+                if let Err(e) = self.commit_write(trimmed, write_wal) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("WAL commit error: {}", e),
+                    };
+                }
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Trigger '{}' dropped.", trigger_name),
+            };
+        }
+
+        if upper == "SHOW TRIGGERS" {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let triggers = self.triggers.read().unwrap_or_else(|e| e.into_inner());
+            let mut list: Vec<&TriggerDef> = triggers.values().collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            let rows = list
+                .into_iter()
+                .map(|t| {
+                    vec![
+                        t.name.clone(),
+                        t.event.as_str().to_string(),
+                        t.table_name.clone(),
+                        t.body_sql.clone(),
+                    ]
+                })
+                .collect();
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec!["name".into(), "event".into(), "table".into(), "sql".into()],
+                rows,
+                message: "OK".into(),
+            };
+        }
+
         if upper.starts_with("ALTER TABLE ") {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             if let Err(e) = self.ensure_can_write(trimmed, write_wal) {
@@ -8024,6 +8367,16 @@ impl LunaEngine {
                     message: format!("WAL commit error: {}", e),
                 };
             }
+            if let Err(e) = self.fire_triggers(&table_name, TriggerEvent::Insert, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: e,
+                };
+            }
             let (columns, rows) = match &returning_plan {
                 Some(plan) => plan.evaluate(&[(id, row_values)]),
                 None => (vec![], vec![]),
@@ -8824,6 +9177,18 @@ impl LunaEngine {
                     message: format!("WAL commit error: {}", e),
                 };
             }
+            if removed > 0 {
+                if let Err(e) = self.fire_triggers(&table_name, TriggerEvent::Delete, write_wal) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: e,
+                    };
+                }
+            }
             let (columns, rows) = match &returning_plan {
                 Some(plan) => plan.evaluate(&to_remove),
                 None => (vec![], vec![]),
@@ -8924,6 +9289,10 @@ impl LunaEngine {
                     message: format!("WAL commit error: {}", e),
                 };
             }
+            self.triggers
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, t| !t.table_name.eq_ignore_ascii_case(&table_name));
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -9319,6 +9688,18 @@ impl LunaEngine {
                     rows: vec![],
                     message: format!("WAL commit error: {}", e),
                 };
+            }
+            if updated > 0 {
+                if let Err(e) = self.fire_triggers(&table_name, TriggerEvent::Update, write_wal) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: e,
+                    };
+                }
             }
             let (columns, rows) = match &returning_plan {
                 Some(plan) => {
