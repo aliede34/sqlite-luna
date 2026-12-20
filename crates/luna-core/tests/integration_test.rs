@@ -1575,41 +1575,66 @@ fn test_hybrid_search_rrf_bm25_and_hnsw() {
         .execute("INSERT INTO kb VALUES ('bm25_only', 'rust database engine storage', '[-1.0, 0.0, 0.0]')")
         .ok);
     // Row 2: strong vector match only, unrelated text
-    assert!(eng
-        .execute("INSERT INTO kb VALUES ('vec_only', 'bananas and tropical fruit', '[1.0, 0.0, 0.0]')")
-        .ok);
+    assert!(
+        eng.execute(
+            "INSERT INTO kb VALUES ('vec_only', 'bananas and tropical fruit', '[1.0, 0.0, 0.0]')"
+        )
+        .ok
+    );
     // Row 3: matches BOTH BM25 ("rust database") AND vector ([0.98, 0.2, 0.0]) -> should win RRF!
     assert!(eng
         .execute("INSERT INTO kb VALUES ('hybrid_winner', 'rust database vector search', '[0.98, 0.2, 0.0]')")
         .ok);
     // Row 4: weak match on both
-    assert!(eng
-        .execute("INSERT INTO kb VALUES ('weak', 'unrelated document', '[0.0, 0.0, 1.0]')")
-        .ok);
+    assert!(
+        eng.execute("INSERT INTO kb VALUES ('weak', 'unrelated document', '[0.0, 0.0, 1.0]')")
+            .ok
+    );
 
     // Fallback path (no explicit FTS or HNSW index yet)
     let fallback = eng.execute("HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
-    assert!(fallback.ok, "fallback HYBRID_SEARCH failed: {}", fallback.message);
-    assert_eq!(fallback.columns, vec!["id", "rrf_score", "title", "body", "emb"]);
+    assert!(
+        fallback.ok,
+        "fallback HYBRID_SEARCH failed: {}",
+        fallback.message
+    );
+    assert_eq!(
+        fallback.columns,
+        vec!["id", "rrf_score", "title", "body", "emb"]
+    );
     assert_eq!(fallback.rows.len(), 3);
     assert_eq!(fallback.rows[0][2], "hybrid_winner");
 
-    let explain_scan = eng.execute("EXPLAIN HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
-    assert!(explain_scan.ok, "EXPLAIN fallback failed: {}", explain_scan.message);
+    let explain_scan =
+        eng.execute("EXPLAIN HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
+    assert!(
+        explain_scan.ok,
+        "EXPLAIN fallback failed: {}",
+        explain_scan.message
+    );
     assert!(explain_scan.rows[0][0].contains("RRF k=60"));
 
     // Create explicit BM25 FTS index and HNSW vector index
     assert!(eng.execute("CREATE FTS INDEX idx_kb_fts ON kb (body)").ok);
     assert!(eng.execute("CREATE VECTOR INDEX idx_kb_vec ON kb (emb)").ok);
 
-    let explain_idx = eng.execute("EXPLAIN SELECT HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
-    assert!(explain_idx.ok, "EXPLAIN indexed failed: {}", explain_idx.message);
+    let explain_idx =
+        eng.execute("EXPLAIN SELECT HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
+    assert!(
+        explain_idx.ok,
+        "EXPLAIN indexed failed: {}",
+        explain_idx.message
+    );
     assert!(explain_idx.rows[0][0].contains("BM25 FTS Index"));
     assert!(explain_idx.rows[0][0].contains("HNSW Vector Index"));
 
     // Direct HYBRID_SEARCH(...)
     let direct = eng.execute("HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
-    assert!(direct.ok, "indexed HYBRID_SEARCH failed: {}", direct.message);
+    assert!(
+        direct.ok,
+        "indexed HYBRID_SEARCH failed: {}",
+        direct.message
+    );
     assert_eq!(direct.rows.len(), 3);
     assert_eq!(direct.rows[0][2], "hybrid_winner");
 
@@ -1624,12 +1649,19 @@ fn test_hybrid_search_rrf_bm25_and_hnsw() {
     // SELECT HYBRID_SEARCH(...) form must produce identical results
     let select_form =
         eng.execute("SELECT HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
-    assert!(select_form.ok, "SELECT HYBRID_SEARCH failed: {}", select_form.message);
+    assert!(
+        select_form.ok,
+        "SELECT HYBRID_SEARCH failed: {}",
+        select_form.message
+    );
     assert_eq!(select_form.columns, direct.columns);
     assert_eq!(select_form.rows, direct.rows);
 
     // Error cases
-    assert!(!eng.execute("HYBRID_SEARCH(missing_tbl, 'rust', '[1.0, 0.0]', 3)").ok);
+    assert!(
+        !eng.execute("HYBRID_SEARCH(missing_tbl, 'rust', '[1.0, 0.0]', 3)")
+            .ok
+    );
     assert!(!eng.execute("HYBRID_SEARCH(kb, 'rust', 'not_a_vec', 3)").ok);
     assert!(!eng.execute("HYBRID_SEARCH(kb, 'rust')").ok);
 }
@@ -1648,19 +1680,43 @@ fn test_row_level_ttl_expiration_prune_and_wal_reopen() {
 
     {
         let eng = LunaEngine::open(&db_path).expect("open db");
-        assert!(eng.execute("CREATE TABLE sessions (token TEXT, owner TEXT)").ok);
+        assert!(
+            eng.execute("CREATE TABLE sessions (token TEXT, owner TEXT)")
+                .ok
+        );
         assert!(eng.execute("CREATE TABLE cache (k TEXT, v TEXT)").ok);
 
         // Insert rows with no TTL, long TTL, short TTL (1s), and immediate TTL (0s)
-        assert!(eng.execute("INSERT INTO sessions VALUES ('perm', 'alice')").ok);
-        assert!(eng.execute("INSERT INTO sessions VALUES ('long', 'bob') TTL 60").ok);
-        assert!(eng.execute("INSERT INTO sessions VALUES ('short', 'carol') TTL 1").ok);
-        assert!(eng.execute("INSERT INTO sessions VALUES ('instant', 'dave') TTL 0").ok);
-        assert!(eng.execute("INSERT INTO cache VALUES ('ephemeral', '123') TTL 0").ok);
+        assert!(
+            eng.execute("INSERT INTO sessions VALUES ('perm', 'alice')")
+                .ok
+        );
+        assert!(
+            eng.execute("INSERT INTO sessions VALUES ('long', 'bob') TTL 60")
+                .ok
+        );
+        assert!(
+            eng.execute("INSERT INTO sessions VALUES ('short', 'carol') TTL 1")
+                .ok
+        );
+        assert!(
+            eng.execute("INSERT INTO sessions VALUES ('instant', 'dave') TTL 0")
+                .ok
+        );
+        assert!(
+            eng.execute("INSERT INTO cache VALUES ('ephemeral', '123') TTL 0")
+                .ok
+        );
 
         // Invalid TTL syntax should fail
-        assert!(!eng.execute("INSERT INTO sessions VALUES ('bad', 'x') TTL -5").ok);
-        assert!(!eng.execute("INSERT INTO sessions VALUES ('bad', 'x') TTL abc").ok);
+        assert!(
+            !eng.execute("INSERT INTO sessions VALUES ('bad', 'x') TTL -5")
+                .ok
+        );
+        assert!(
+            !eng.execute("INSERT INTO sessions VALUES ('bad', 'x') TTL abc")
+                .ok
+        );
 
         // Immediately after insert: 'instant' (TTL 0) is already expired, 3 rows remain in sessions
         let sel = eng.execute("SELECT token FROM sessions ORDER BY id ASC");
@@ -1687,7 +1743,11 @@ fn test_row_level_ttl_expiration_prune_and_wal_reopen() {
 
         // PRUNE EXPIRED on a specific table
         let prune_sessions = eng.execute("PRUNE EXPIRED sessions");
-        assert!(prune_sessions.ok, "PRUNE EXPIRED sessions failed: {}", prune_sessions.message);
+        assert!(
+            prune_sessions.ok,
+            "PRUNE EXPIRED sessions failed: {}",
+            prune_sessions.message
+        );
         assert!(
             prune_sessions.message.contains("Pruned 2 expired row(s)"),
             "unexpected prune message: {}",
@@ -1712,7 +1772,10 @@ fn test_row_level_ttl_expiration_prune_and_wal_reopen() {
         assert!(!eng.execute("PRUNE EXPIRED nonexistent_table").ok);
 
         // Insert another short-lived row before closing to verify WAL preserves absolute expiration timestamp
-        assert!(eng.execute("INSERT INTO sessions VALUES ('reopen_expire', 'eve') TTL 1").ok);
+        assert!(
+            eng.execute("INSERT INTO sessions VALUES ('reopen_expire', 'eve') TTL 1")
+                .ok
+        );
     }
 
     // Sleep while DB is closed so 'reopen_expire' expires before WAL replay
@@ -1800,7 +1863,11 @@ fn test_default_and_check_constraints_with_compact_wal() {
     // Reopen from compacted WAL and verify DEFAULT + CHECK still enforced
     let eng2 = LunaEngine::open(&tmp.db).expect("reopen failed");
     let r3 = eng2.execute("INSERT INTO accounts (name) VALUES ('Carol')");
-    assert!(r3.ok, "post-COMPACT INSERT with DEFAULT failed: {}", r3.message);
+    assert!(
+        r3.ok,
+        "post-COMPACT INSERT with DEFAULT failed: {}",
+        r3.message
+    );
 
     let carol = eng2.execute("SELECT name, role, age, status FROM accounts WHERE name = 'Carol'");
     assert_eq!(carol.rows, vec![vec!["Carol", "member", "18", "active"]]);
@@ -1827,14 +1894,20 @@ fn test_live_restore_replaces_state_wal_and_records_mvcc_version() {
     {
         let eng = LunaEngine::open(&tmp.db).expect("open failed");
         assert!(eng.execute("CREATE TABLE accounts (name, balance)").ok);
-        assert!(eng.execute("INSERT INTO accounts VALUES ('alice', '100')").ok);
+        assert!(
+            eng.execute("INSERT INTO accounts VALUES ('alice', '100')")
+                .ok
+        );
         assert!(eng.execute("INSERT INTO accounts VALUES ('bob', '200')").ok);
 
         let b = eng.execute(&format!("BACKUP '{}'", bak_name));
         assert!(b.ok, "BACKUP failed: {}", b.message);
 
         // Mutate state after backup
-        assert!(eng.execute("INSERT INTO accounts VALUES ('charlie', '300')").ok);
+        assert!(
+            eng.execute("INSERT INTO accounts VALUES ('charlie', '300')")
+                .ok
+        );
         assert!(eng.execute("CREATE TABLE extra (v)").ok);
         assert!(eng.execute("INSERT INTO extra VALUES ('temp')").ok);
         assert_eq!(eng.execute("SELECT COUNT(*) FROM accounts").rows[0][0], "3");
@@ -1877,7 +1950,10 @@ fn test_live_restore_replaces_state_wal_and_records_mvcc_version() {
 
     // Reopen from disk to verify WAL was atomically replaced
     let eng2 = LunaEngine::open(&tmp.db).expect("reopen after restore failed");
-    assert_eq!(eng2.execute("SELECT COUNT(*) FROM accounts").rows[0][0], "2");
+    assert_eq!(
+        eng2.execute("SELECT COUNT(*) FROM accounts").rows[0][0],
+        "2"
+    );
     assert!(!eng2.execute("SELECT * FROM extra").ok);
 
     let _ = std::fs::remove_file(&bak_path);
@@ -1914,17 +1990,26 @@ fn test_live_restore_security_confinement_and_corrupt_backup_isolation() {
     // 3. Reject RESTORE inside an active transaction
     assert!(eng.execute("BEGIN").ok);
     let r_tx = eng.execute(&format!("RESTORE '{}'", valid_name));
-    assert!(!r_tx.ok, "RESTORE inside active transaction must be rejected");
+    assert!(
+        !r_tx.ok,
+        "RESTORE inside active transaction must be rejected"
+    );
     assert!(eng.execute("ROLLBACK").ok);
 
     // 4. Corrupt backup must fail validation without mutating live state
     let corrupt_name = format!("luna_restore_corrupt_{}.bak", std::process::id());
     let corrupt_path = tmp.db.parent().unwrap().join(&corrupt_name);
-    std::fs::write(&corrupt_path, "@CHK=deadbeef INSERT INTO items VALUES ('evil')\n")
-        .expect("write corrupt backup failed");
+    std::fs::write(
+        &corrupt_path,
+        "@CHK=deadbeef INSERT INTO items VALUES ('evil')\n",
+    )
+    .expect("write corrupt backup failed");
     let r_corrupt = eng.execute(&format!("RESTORE '{}'", corrupt_name));
     assert!(!r_corrupt.ok, "corrupt backup must be rejected");
-    assert_eq!(eng.execute("SELECT name FROM items").rows, vec![vec!["safe"]]);
+    assert_eq!(
+        eng.execute("SELECT name FROM items").rows,
+        vec![vec!["safe"]]
+    );
 
     let _ = std::fs::remove_file(&valid_path);
     let _ = std::fs::remove_file(&corrupt_path);

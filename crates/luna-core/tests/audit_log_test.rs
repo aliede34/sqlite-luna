@@ -23,28 +23,36 @@ fn test_show_audit_log_ddl_dml_backup_restore_and_auth() {
     let engine = LunaEngine::open(&db_path).expect("open engine");
 
     // DDL + DML in explicit session 42
-    assert!(engine
-        .execute_in_session("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)", 42)
-        .ok);
-    assert!(engine
-        .execute_in_session("INSERT INTO items (id, name) VALUES (1, 'alpha')", 42)
-        .ok);
-    assert!(engine
-        .execute_in_session("UPDATE items SET name = 'beta' WHERE id = 1", 42)
-        .ok);
-    assert!(engine
-        .execute_in_session("DELETE FROM items WHERE id = 1", 42)
-        .ok);
+    assert!(
+        engine
+            .execute_in_session("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)", 42)
+            .ok
+    );
+    assert!(
+        engine
+            .execute_in_session("INSERT INTO items (id, name) VALUES (1, 'alpha')", 42)
+            .ok
+    );
+    assert!(
+        engine
+            .execute_in_session("UPDATE items SET name = 'beta' WHERE id = 1", 42)
+            .ok
+    );
+    assert!(
+        engine
+            .execute_in_session("DELETE FROM items WHERE id = 1", 42)
+            .ok
+    );
 
     // Read-only SELECT should not be audited
-    assert!(engine
-        .execute_in_session("SELECT * FROM items", 42)
-        .ok);
+    assert!(engine.execute_in_session("SELECT * FROM items", 42).ok);
 
     // BACKUP in session 77
-    assert!(engine
-        .execute_in_session("BACKUP 'audit_backup.wal'", 77)
-        .ok);
+    assert!(
+        engine
+            .execute_in_session("BACKUP 'audit_backup.wal'", 77)
+            .ok
+    );
 
     // RESTORE attempt (even if unsupported/error, it is still audited with ok=false or ok=true)
     let _ = engine.execute_in_session("RESTORE FROM 'audit_backup.wal'", 77);
@@ -70,7 +78,11 @@ fn test_show_audit_log_ddl_dml_backup_restore_and_auth() {
 
     // Verify timestamp format (ISO-8601 UTC ending in Z)
     for row in &res.rows {
-        assert!(row[0].ends_with('Z') && row[0].len() == 20, "bad ts: {}", row[0]);
+        assert!(
+            row[0].ends_with('Z') && row[0].len() == 20,
+            "bad ts: {}",
+            row[0]
+        );
     }
 
     // Verify actions, sessions, targets, and ok flags

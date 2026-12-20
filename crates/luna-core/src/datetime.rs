@@ -140,10 +140,7 @@ pub fn parse_timestamp_to_epoch(raw: &str) -> Option<i64> {
         let mut rest = &time_part[8..];
         // Optional fractional seconds (.digits)
         if let Some(after_dot) = rest.strip_prefix('.') {
-            let frac_len = after_dot
-                .bytes()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
+            let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
             if frac_len == 0 {
                 return None;
             }
@@ -199,7 +196,8 @@ pub fn date_add(ts_or_epoch: &str, seconds_str: &str) -> String {
 
 /// SQL `DATE_DIFF(ts1, ts2)`: returns the difference in seconds (`ts1 - ts2`) as a string.
 pub fn date_diff(ts1: &str, ts2: &str) -> String {
-    let (Some(e1), Some(e2)) = (parse_timestamp_to_epoch(ts1), parse_timestamp_to_epoch(ts2)) else {
+    let (Some(e1), Some(e2)) = (parse_timestamp_to_epoch(ts1), parse_timestamp_to_epoch(ts2))
+    else {
         return String::new();
     };
     e1.saturating_sub(e2).to_string()
@@ -244,10 +242,7 @@ mod tests {
             parse_timestamp_to_epoch("2023-11-15T00:13:20+02:00"),
             Some(1_700_000_000)
         );
-        assert_eq!(
-            parse_timestamp_to_epoch("1970-01-02"),
-            Some(86_400)
-        );
+        assert_eq!(parse_timestamp_to_epoch("1970-01-02"), Some(86_400));
         assert!(parse_timestamp_to_epoch("not-a-date").is_none());
     }
 

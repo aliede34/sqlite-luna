@@ -35,15 +35,21 @@ fn test_sql_datetime_functions_end_to_end() {
     let tmp = TempDb::new("luna_dt_test");
     let engine = LunaEngine::open(&tmp.db).expect("open db");
 
-    assert!(engine
-        .execute("CREATE TABLE events (name TEXT, ts TEXT, offset_secs INT)")
-        .ok);
-    assert!(engine
-        .execute("INSERT INTO events VALUES ('launch', '2024-01-01T00:00:00Z', 3600)")
-        .ok);
-    assert!(engine
-        .execute("INSERT INTO events VALUES ('epoch_row', '1700000000', -60)")
-        .ok);
+    assert!(
+        engine
+            .execute("CREATE TABLE events (name TEXT, ts TEXT, offset_secs INT)")
+            .ok
+    );
+    assert!(
+        engine
+            .execute("INSERT INTO events VALUES ('launch', '2024-01-01T00:00:00Z', 3600)")
+            .ok
+    );
+    assert!(
+        engine
+            .execute("INSERT INTO events VALUES ('epoch_row', '1700000000', -60)")
+            .ok
+    );
 
     // NOW() and UNIX_EPOCH()
     let res = engine.execute("SELECT NOW() AS now_ts, UNIX_EPOCH() AS ep FROM events LIMIT 1");

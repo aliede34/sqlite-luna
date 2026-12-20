@@ -86,7 +86,8 @@ pub fn strip_ttl_clause(sql: &str) -> Result<(&str, Option<u64>), String> {
             } else if b == b')' {
                 depth = (depth - 1).max(0);
             } else if depth == 0 && i + 3 <= upper_bytes.len() && &upper_bytes[i..i + 3] == b"TTL" {
-                let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let left_ok =
+                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
                 let right_ok = i + 3 == bytes.len()
                     || !(bytes[i + 3].is_ascii_alphanumeric() || bytes[i + 3] == b'_');
                 if left_ok && right_ok {

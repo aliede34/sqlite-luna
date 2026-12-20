@@ -44,13 +44,19 @@ fn test_create_table_if_not_exists_and_drop_table_if_exists() {
     assert!(!r.ok);
 
     // CREATE TABLE IF NOT EXISTS creates table
-    let r = eng.execute("CREATE TABLE IF NOT EXISTS items (code TEXT PRIMARY KEY, name TEXT NOT NULL)");
+    let r =
+        eng.execute("CREATE TABLE IF NOT EXISTS items (code TEXT PRIMARY KEY, name TEXT NOT NULL)");
     assert!(r.ok, "CREATE TABLE IF NOT EXISTS failed: {}", r.message);
     assert!(eng.execute("INSERT INTO items VALUES ('a1', 'Alpha')").ok);
 
     // CREATE TABLE IF NOT EXISTS on existing table succeeds and preserves rows
-    let r = eng.execute("CREATE TABLE IF NOT EXISTS items (code TEXT PRIMARY KEY, name TEXT NOT NULL)");
-    assert!(r.ok, "second CREATE TABLE IF NOT EXISTS should succeed: {}", r.message);
+    let r =
+        eng.execute("CREATE TABLE IF NOT EXISTS items (code TEXT PRIMARY KEY, name TEXT NOT NULL)");
+    assert!(
+        r.ok,
+        "second CREATE TABLE IF NOT EXISTS should succeed: {}",
+        r.message
+    );
     let sel = eng.execute("SELECT code, name FROM items");
     assert!(sel.ok);
     assert_eq!(sel.rows.len(), 1);
@@ -62,7 +68,11 @@ fn test_create_table_if_not_exists_and_drop_table_if_exists() {
 
     // DROP TABLE IF EXISTS drops existing table
     let r = eng.execute("DROP TABLE IF EXISTS items");
-    assert!(r.ok, "DROP TABLE IF EXISTS on existing failed: {}", r.message);
+    assert!(
+        r.ok,
+        "DROP TABLE IF EXISTS on existing failed: {}",
+        r.message
+    );
     assert!(!eng.execute("SELECT * FROM items").ok);
 
     // Second DROP TABLE IF EXISTS is idempotent
@@ -75,10 +85,15 @@ fn test_drop_table_if_exists_enforces_incoming_fk() {
     let tmp = TempDb::new("luna_drop_if_exists_fk");
     let eng = LunaEngine::open(&tmp.db).expect("open failed");
 
-    assert!(eng.execute("CREATE TABLE parents (code TEXT PRIMARY KEY)").ok);
     assert!(
-        eng.execute("CREATE TABLE children (pcode TEXT, FOREIGN KEY (pcode) REFERENCES parents(code))")
+        eng.execute("CREATE TABLE parents (code TEXT PRIMARY KEY)")
             .ok
+    );
+    assert!(
+        eng.execute(
+            "CREATE TABLE children (pcode TEXT, FOREIGN KEY (pcode) REFERENCES parents(code))"
+        )
+        .ok
     );
 
     // Even with IF EXISTS, dropping a table referenced by an incoming FK must fail
@@ -99,7 +114,10 @@ fn test_truncate_table_clears_rows_and_indexes_preserves_schema_and_wal() {
                 .ok
         );
         assert!(eng.execute("CREATE INDEX idx_docs_code ON docs (code)").ok);
-        assert!(eng.execute("CREATE FTS INDEX fts_docs_body ON docs (body)").ok);
+        assert!(
+            eng.execute("CREATE FTS INDEX fts_docs_body ON docs (body)")
+                .ok
+        );
         assert!(eng.execute("CREATE VECTOR INDEX vec_docs ON docs (vec)").ok);
 
         assert!(
@@ -138,7 +156,10 @@ fn test_truncate_table_clears_rows_and_indexes_preserves_schema_and_wal() {
         assert!(vec_res.rows.is_empty());
 
         // Schema & constraints are preserved: NOT NULL still enforced, old PK 'd1' can be re-inserted
-        assert!(!eng.execute("INSERT INTO docs VALUES ('d3', '', '[0.5, 0.5]')").ok);
+        assert!(
+            !eng.execute("INSERT INTO docs VALUES ('d3', '', '[0.5, 0.5]')")
+                .ok
+        );
         assert!(
             eng.execute("INSERT INTO docs VALUES ('d1', 'fresh content', '[1.0, 0.0]')")
                 .ok
@@ -156,12 +177,20 @@ fn test_truncate_table_clears_rows_and_indexes_preserves_schema_and_wal() {
 
         // Indexes still work for newly inserted rows
         let fts2 = eng.execute("FULLTEXT_SEARCH(docs, 'fresh', 5)");
-        assert!(fts2.ok, "FULLTEXT_SEARCH after re-insert failed: {}", fts2.message);
+        assert!(
+            fts2.ok,
+            "FULLTEXT_SEARCH after re-insert failed: {}",
+            fts2.message
+        );
         assert_eq!(fts2.rows.len(), 1);
         assert_eq!(fts2.rows[0][0], "1");
 
         let vec_res2 = eng.execute("VECTOR_SEARCH(docs, '[1.0, 0.0]', 5)");
-        assert!(vec_res2.ok, "VECTOR_SEARCH after re-insert failed: {}", vec_res2.message);
+        assert!(
+            vec_res2.ok,
+            "VECTOR_SEARCH after re-insert failed: {}",
+            vec_res2.message
+        );
         assert_eq!(vec_res2.rows.len(), 1);
         assert_eq!(vec_res2.rows[0][0], "1");
     }
@@ -181,19 +210,28 @@ fn test_truncate_table_enforces_incoming_fk_and_batch_wal() {
     let tmp = TempDb::new("luna_truncate_fk_batch");
     {
         let eng = LunaEngine::open(&tmp.db).expect("open failed");
-        assert!(eng.execute("CREATE TABLE depts (code TEXT PRIMARY KEY, title TEXT)").ok);
+        assert!(
+            eng.execute("CREATE TABLE depts (code TEXT PRIMARY KEY, title TEXT)")
+                .ok
+        );
         assert!(
             eng.execute(
                 "CREATE TABLE staff (name TEXT, dept_code TEXT, FOREIGN KEY (dept_code) REFERENCES depts(code))"
             )
             .ok
         );
-        assert!(eng.execute("INSERT INTO depts VALUES ('eng', 'Engineering')").ok);
+        assert!(
+            eng.execute("INSERT INTO depts VALUES ('eng', 'Engineering')")
+                .ok
+        );
         assert!(eng.execute("INSERT INTO staff VALUES ('Ali', 'eng')").ok);
 
         // TRUNCATE parent while child references it must fail
         let r = eng.execute("TRUNCATE TABLE depts");
-        assert!(!r.ok, "TRUNCATE TABLE must fail when referenced by incoming FK");
+        assert!(
+            !r.ok,
+            "TRUNCATE TABLE must fail when referenced by incoming FK"
+        );
 
         // Parent row still intact
         let sel = eng.execute("SELECT code FROM depts");

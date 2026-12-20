@@ -301,21 +301,23 @@ mod tests {
         let path = temp_db_path("basic");
         let engine = LunaEngine::open(&path).unwrap();
 
-        assert!(engine
-            .execute("CREATE TABLE users (id INT, name TEXT, age INT)")
-            .ok);
-        assert!(engine
-            .execute("INSERT INTO users VALUES (1, 'Alice', 30)")
-            .ok);
-        assert!(engine
-            .execute("INSERT INTO users VALUES (2, 'Bob', 25)")
-            .ok);
-        assert!(engine
-            .execute("INSERT INTO users VALUES (3, 'Alice', NULL)")
-            .ok);
-        assert!(engine
-            .execute("INSERT INTO users VALUES (4, '', 40)")
-            .ok);
+        assert!(
+            engine
+                .execute("CREATE TABLE users (id INT, name TEXT, age INT)")
+                .ok
+        );
+        assert!(
+            engine
+                .execute("INSERT INTO users VALUES (1, 'Alice', 30)")
+                .ok
+        );
+        assert!(engine.execute("INSERT INTO users VALUES (2, 'Bob', 25)").ok);
+        assert!(
+            engine
+                .execute("INSERT INTO users VALUES (3, 'Alice', NULL)")
+                .ok
+        );
+        assert!(engine.execute("INSERT INTO users VALUES (4, '', 40)").ok);
 
         let res = engine.execute("ANALYZE TABLE users");
         assert!(res.ok, "ANALYZE failed: {}", res.message);
@@ -377,9 +379,7 @@ mod tests {
         let path = temp_db_path("empty_and_num");
         let engine = LunaEngine::open(&path).unwrap();
 
-        assert!(engine
-            .execute("CREATE TABLE scores (id INT, val INT)")
-            .ok);
+        assert!(engine.execute("CREATE TABLE scores (id INT, val INT)").ok);
 
         // Empty table stats (live, before ANALYZE)
         let empty = engine.execute("SHOW TABLE STATS scores");

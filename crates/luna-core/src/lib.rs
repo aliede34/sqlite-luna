@@ -1,11 +1,11 @@
 pub mod audit;
-pub mod hybrid;
-pub mod pager;
-pub mod ttl;
-pub mod rbac;
 pub mod datetime;
+pub mod hybrid;
 pub mod json_funcs;
+pub mod pager;
+pub mod rbac;
 pub mod stats;
+pub mod ttl;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -991,8 +991,8 @@ fn find_top_level_arith_op(s: &str) -> Option<(usize, ArithOp)> {
         if paren_depth == 0 {
             // Track CASE ... END blocks so operators inside CASE aren't split at top level.
             if b.is_ascii_alphabetic() {
-                let prev_is_ident = i > 0
-                    && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let prev_is_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
                 if !prev_is_ident {
                     if i + 4 <= len
                         && bytes[i..i + 4].eq_ignore_ascii_case(b"CASE")
@@ -3138,9 +3138,8 @@ fn validate_row_constraints(
         }
         if let Some(ref check_sql) = cons.check_expr {
             let resolver = SingleTableResolver { table };
-            let expr = parse_where_expr(check_sql, &resolver).map_err(|e| {
-                format!("CHECK constraint error on {}.{}: {}", table_name, col, e)
-            })?;
+            let expr = parse_where_expr(check_sql, &resolver)
+                .map_err(|e| format!("CHECK constraint error on {}.{}: {}", table_name, col, e))?;
             let row_id = ignore_row_id.unwrap_or(table.next_id);
             if !matches_where_expr(Some(&expr), row_id, row_values) {
                 return Err(format!(
@@ -3263,6 +3262,10 @@ impl LunaEngine {
             oltp_queries: AtomicU64::new(0),
             olap_queries: AtomicU64::new(0),
             wal_writes: AtomicU64::new(0),
+            triggers: Arc::new(RwLock::new(HashMap::new())),
+            table_stats: Arc::new(stats::StatsCatalog::new()),
+            audit_log: Arc::new(Mutex::new(audit::AuditLog::default())),
+            rbac_tokens: Arc::new(RwLock::new(rbac::TokenStore::new())),
         }
     }
 
@@ -3596,7 +3599,13 @@ impl LunaEngine {
 
     fn record_sql_audit(&self, sql: &str, res: &QueryResult) {
         if let Some((action, target)) = audit::classify_sql_audit(sql) {
-            self.record_audit_event(current_session_key(), &action, &target, res.ok, &res.message);
+            self.record_audit_event(
+                current_session_key(),
+                &action,
+                &target,
+                res.ok,
+                &res.message,
+            );
         }
     }
 
@@ -4003,11 +4012,7 @@ impl LunaEngine {
                     .iter()
                     .map(|v| format!("'{}'", v.replace('\'', "''")))
                     .collect();
-                let base_insert = format!(
-                    "INSERT INTO {} VALUES ({})",
-                    t.name,
-                    quoted.join(", ")
-                );
+                let base_insert = format!("INSERT INTO {} VALUES ({})", t.name, quoted.join(", "));
                 let insert_line = ttl::format_wal_insert(
                     Some(*id),
                     t.row_expirations.get(id).copied(),
@@ -5241,10 +5246,7 @@ impl LunaEngine {
         if let Some(parsed) = rbac::parse_rbac_command(trimmed) {
             let (ok, columns, rows, message) = match parsed {
                 Ok(cmd) => {
-                    let mut store = self
-                        .rbac_tokens
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut store = self.rbac_tokens.write().unwrap_or_else(|e| e.into_inner());
                     rbac::execute_rbac_command(&mut store, cmd)
                 }
                 Err(e) => (false, vec![], vec![], e),
@@ -6319,9 +6321,8 @@ impl LunaEngine {
                             brute.push((best_sim, id));
                         }
                     }
-                    brute.sort_by(|a, b| {
-                        b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
-                    });
+                    brute
+                        .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
                     brute.truncate(fetch_k);
                     brute
                 }
@@ -7992,11 +7993,7 @@ impl LunaEngine {
                 for (idx, cons) in new_table.constraints.iter().enumerate() {
                     if let Some(ref chk) = cons.check_expr {
                         if let Err(msg) = parse_where_expr(chk, &resolver) {
-                            let col = new_table
-                                .columns
-                                .get(idx)
-                                .map(|s| s.as_str())
-                                .unwrap_or("");
+                            let col = new_table.columns.get(idx).map(|s| s.as_str()).unwrap_or("");
                             return QueryResult {
                                 ok: false,
                                 engine_core: "OLTP-Core",
@@ -8099,7 +8096,8 @@ impl LunaEngine {
                 tables.keys().cloned().collect()
             };
 
-            let mut removed_by_table: Vec<(String, Vec<(u64, Vec<String>)>)> = Vec::new();
+            type RemovedTableRows = (String, Vec<(u64, Vec<String>)>);
+            let mut removed_by_table: Vec<RemovedTableRows> = Vec::new();
             let mut total_pruned = 0usize;
             for tname in table_names {
                 let expired_ids: Vec<u64> = tables
@@ -8239,8 +8237,8 @@ impl LunaEngine {
                     };
                 }
             };
-            let row_expires_at =
-                explicit_expires.or_else(|| ttl_secs.map(|s| ttl::now_unix_secs().saturating_add(s)));
+            let row_expires_at = explicit_expires
+                .or_else(|| ttl_secs.map(|s| ttl::now_unix_secs().saturating_add(s)));
 
             let rest = insert_sql[12..].trim();
             let Some(val_idx) = find_keyword_outside_quotes(rest, "VALUES") else {
@@ -9839,9 +9837,7 @@ impl LunaEngine {
                 let is_quoted_lit = (raw_rhs.starts_with('\'')
                     && raw_rhs.ends_with('\'')
                     && raw_rhs.len() >= 2)
-                    || (raw_rhs.starts_with('"')
-                        && raw_rhs.ends_with('"')
-                        && raw_rhs.len() >= 2);
+                    || (raw_rhs.starts_with('"') && raw_rhs.ends_with('"') && raw_rhs.len() >= 2);
                 let rhs_expr = if !is_quoted_lit
                     && (find_top_level_arith_op(raw_rhs).is_some()
                         || (raw_rhs.contains('(') && raw_rhs.ends_with(')'))

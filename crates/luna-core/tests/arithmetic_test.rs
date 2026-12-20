@@ -106,12 +106,19 @@ fn test_arithmetic_division_by_zero_and_non_finite_safety() {
         eng.execute("CREATE TABLE nums (label TEXT, a TEXT, b TEXT)")
             .ok
     );
-    assert!(eng.execute("INSERT INTO nums VALUES ('zero', '10', '0')").ok);
+    assert!(
+        eng.execute("INSERT INTO nums VALUES ('zero', '10', '0')")
+            .ok
+    );
 
     let res = eng.execute(
         "SELECT a / 0 AS d1, a / b AS d2, 1e308 * 10 AS ovf, label + 1 AS non_num FROM nums",
     );
-    assert!(res.ok, "Div-by-zero SELECT should not fail: {}", res.message);
+    assert!(
+        res.ok,
+        "Div-by-zero SELECT should not fail: {}",
+        res.message
+    );
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0], vec!["", "", "", ""]);
 

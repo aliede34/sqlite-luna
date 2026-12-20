@@ -16,9 +16,11 @@ fn test_insert_update_delete_returning_star_and_columns() {
     let db_path = temp_db_path("basic");
     let engine = LunaEngine::open(&db_path).unwrap();
 
-    assert!(engine
-        .execute("CREATE TABLE users (name TEXT, age INT, role TEXT)")
-        .ok);
+    assert!(
+        engine
+            .execute("CREATE TABLE users (name TEXT, age INT, role TEXT)")
+            .ok
+    );
 
     // INSERT ... RETURNING *
     let r1 = engine.execute("INSERT INTO users VALUES ('alice', 30, 'admin') RETURNING *");
@@ -102,9 +104,7 @@ fn test_returning_on_conflict_and_error_atomicity() {
     let db_path = temp_db_path("conflict_err");
     let engine = LunaEngine::open(&db_path).unwrap();
 
-    assert!(engine
-        .execute("CREATE TABLE kv (k TEXT UNIQUE, v TEXT)")
-        .ok);
+    assert!(engine.execute("CREATE TABLE kv (k TEXT UNIQUE, v TEXT)").ok);
 
     let r1 = engine.execute("INSERT INTO kv VALUES ('a', '1') RETURNING *");
     assert!(r1.ok, "{}", r1.message);

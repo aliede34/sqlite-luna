@@ -101,6 +101,7 @@ impl CdcBroadcaster {
         count
     }
 
+    #[allow(dead_code)]
     fn events_since(&self, last_id: u64) -> Vec<CdcEvent> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -161,7 +162,11 @@ fn extract_cdc_ops(sql: &str) -> Vec<(String, String, String)> {
             }
             "UPDATE" => {
                 // UPDATE [OR <action>] <table> SET ...
-                let tbl_idx = if tokens.get(1).map(|t| t.eq_ignore_ascii_case("OR")).unwrap_or(false) {
+                let tbl_idx = if tokens
+                    .get(1)
+                    .map(|t| t.eq_ignore_ascii_case("OR"))
+                    .unwrap_or(false)
+                {
                     3
                 } else {
                     1
@@ -2898,13 +2903,11 @@ fn handle_http(
         }
 
         if method == "GET" && path == "/api/stream" {
-            let query_since = parts[1]
-                .split_once('?')
-                .and_then(|(_, q)| {
-                    q.split('&')
-                        .find_map(|kv| kv.strip_prefix("since="))
-                        .and_then(|v| v.parse::<u64>().ok())
-                });
+            let query_since = parts[1].split_once('?').and_then(|(_, q)| {
+                q.split('&')
+                    .find_map(|kv| kv.strip_prefix("since="))
+                    .and_then(|v| v.parse::<u64>().ok())
+            });
             let header_since = get_header_value(&head_part, "last-event-id")
                 .and_then(|v| v.trim().parse::<u64>().ok());
             let mut last_id = query_since.or(header_since).unwrap_or(0);

@@ -2,10 +2,7 @@ use luna_core::LunaEngine;
 
 #[test]
 fn test_json_extract_set_keys_in_select_and_update() {
-    let dir = std::env::temp_dir().join(format!(
-        "luna_json_funcs_test_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("luna_json_funcs_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("test.db");
@@ -47,14 +44,12 @@ fn test_json_extract_set_keys_in_select_and_update() {
     assert_eq!(res.rows[0][0], "Istanbul");
 
     // JSON_SET in UPDATE ... SET col = JSON_SET(...)
-    let res = engine.execute(
-        "UPDATE docs SET meta = JSON_SET(meta, 'age', 31) WHERE title = 'doc1'",
-    );
+    let res =
+        engine.execute("UPDATE docs SET meta = JSON_SET(meta, 'age', 31) WHERE title = 'doc1'");
     assert!(res.ok, "UPDATE JSON_SET failed: {}", res.message);
 
-    let res = engine.execute(
-        "UPDATE docs SET meta = JSON_SET(meta, 'city', 'Ankara') WHERE title = 'doc1'",
-    );
+    let res = engine
+        .execute("UPDATE docs SET meta = JSON_SET(meta, 'city', 'Ankara') WHERE title = 'doc1'");
     assert!(res.ok, "UPDATE JSON_SET add key failed: {}", res.message);
 
     let res = engine.execute(

@@ -102,8 +102,7 @@ fn split_top_level_args(raw: &str) -> Vec<String> {
 fn unquote(raw: &str) -> String {
     let s = raw.trim();
     if s.len() >= 2
-        && ((s.starts_with('\'') && s.ends_with('\''))
-            || (s.starts_with('"') && s.ends_with('"')))
+        && ((s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')))
     {
         s[1..s.len() - 1].to_string()
     } else {
@@ -112,7 +111,11 @@ fn unquote(raw: &str) -> String {
 }
 
 fn parse_vector_literal(s: &str) -> Option<Vec<f64>> {
-    let inner = s.trim().trim_start_matches('[').trim_end_matches(']').trim();
+    let inner = s
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
     if inner.is_empty() {
         return None;
     }
@@ -135,9 +138,7 @@ fn parse_vector_literal(s: &str) -> Option<Vec<f64>> {
 pub fn parse_hybrid_search_args(inner: &str) -> Result<HybridSearchArgs, String> {
     let items = split_top_level_args(inner);
     if items.len() < 3 || items.len() > 4 {
-        return Err(
-            "Usage: HYBRID_SEARCH(table, 'text_query', '[0.1, 0.2, ...]', 5)".to_string(),
-        );
+        return Err("Usage: HYBRID_SEARCH(table, 'text_query', '[0.1, 0.2, ...]', 5)".to_string());
     }
 
     let table_name = unquote(&items[0]);
@@ -147,8 +148,8 @@ pub fn parse_hybrid_search_args(inner: &str) -> Result<HybridSearchArgs, String>
 
     let text_query = unquote(&items[1]);
     let vec_str = unquote(&items[2]);
-    let query_vec = parse_vector_literal(&vec_str)
-        .ok_or_else(|| "Invalid query vector.".to_string())?;
+    let query_vec =
+        parse_vector_literal(&vec_str).ok_or_else(|| "Invalid query vector.".to_string())?;
 
     let top_k = match items.get(3) {
         Some(raw_k) => raw_k

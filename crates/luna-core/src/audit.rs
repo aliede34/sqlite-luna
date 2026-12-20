@@ -191,7 +191,7 @@ pub fn parse_show_audit_log_limit(sql: &str) -> Result<Option<Option<usize>>, St
 
 fn clean_ident(raw: &str) -> String {
     raw.trim()
-        .trim_end_matches(|c: char| c == '(' || c == ';' || c == ',')
+        .trim_end_matches(['(', ';', ','])
         .trim_matches(|c: char| c == '"' || c == '\'' || c == '`')
         .to_string()
 }
@@ -212,7 +212,10 @@ pub fn classify_sql_audit(sql: &str) -> Option<(String, String)> {
         "CREATE" => {
             // Handle CREATE USER / CREATE TOKEN as AUTH, otherwise DDL
             let second = tokens.get(1).map(|s| s.to_ascii_uppercase());
-            if matches!(second.as_deref(), Some("USER") | Some("ROLE") | Some("TOKEN")) {
+            if matches!(
+                second.as_deref(),
+                Some("USER") | Some("ROLE") | Some("TOKEN")
+            ) {
                 let target = extract_target_after_keywords(&tokens, 2, &["IF", "NOT", "EXISTS"]);
                 return Some(("AUTH".to_string(), target));
             }
@@ -221,7 +224,10 @@ pub fn classify_sql_audit(sql: &str) -> Option<(String, String)> {
         }
         "DROP" => {
             let second = tokens.get(1).map(|s| s.to_ascii_uppercase());
-            if matches!(second.as_deref(), Some("USER") | Some("ROLE") | Some("TOKEN")) {
+            if matches!(
+                second.as_deref(),
+                Some("USER") | Some("ROLE") | Some("TOKEN")
+            ) {
                 let target = extract_target_after_keywords(&tokens, 2, &["IF", "EXISTS"]);
                 return Some(("AUTH".to_string(), target));
             }

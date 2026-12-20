@@ -59,15 +59,31 @@ fn test_triggers_insert_update_delete_show_and_drop() {
     assert_eq!(show.rows[2][1], "UPDATE");
 
     // INSERT fires trg_ins
-    assert!(engine.execute("INSERT INTO items VALUES ('apple', '10')").ok);
+    assert!(
+        engine
+            .execute("INSERT INTO items VALUES ('apple', '10')")
+            .ok
+    );
     // UPDATE fires trg_upd
-    assert!(engine.execute("UPDATE items SET qty = '20' WHERE name = 'apple'").ok);
+    assert!(
+        engine
+            .execute("UPDATE items SET qty = '20' WHERE name = 'apple'")
+            .ok
+    );
     // UPDATE matching 0 rows does NOT fire trg_upd
-    assert!(engine.execute("UPDATE items SET qty = '30' WHERE name = 'missing'").ok);
+    assert!(
+        engine
+            .execute("UPDATE items SET qty = '30' WHERE name = 'missing'")
+            .ok
+    );
     // DELETE fires trg_del
     assert!(engine.execute("DELETE FROM items WHERE name = 'apple'").ok);
     // DELETE matching 0 rows does NOT fire trg_del
-    assert!(engine.execute("DELETE FROM items WHERE name = 'missing'").ok);
+    assert!(
+        engine
+            .execute("DELETE FROM items WHERE name = 'missing'")
+            .ok
+    );
 
     let audit = engine.execute("SELECT event FROM audit");
     assert!(audit.ok);
@@ -81,7 +97,11 @@ fn test_triggers_insert_update_delete_show_and_drop() {
     assert!(engine.execute("DROP TRIGGER IF EXISTS trg_ins").ok);
 
     // Insert no longer fires trg_ins
-    assert!(engine.execute("INSERT INTO items VALUES ('banana', '5')").ok);
+    assert!(
+        engine
+            .execute("INSERT INTO items VALUES ('banana', '5')")
+            .ok
+    );
     let audit2 = engine.execute("SELECT event FROM audit");
     assert_eq!(audit2.rows.len(), 3);
 
@@ -141,7 +161,11 @@ fn test_trigger_wal_and_compact_persistence_and_batch() {
         assert_eq!(show.rows[0][0], "trg_order");
 
         let log = engine.execute("SELECT msg FROM log");
-        assert_eq!(log.rows.len(), 1, "WAL replay should not double-fire trigger");
+        assert_eq!(
+            log.rows.len(),
+            1,
+            "WAL replay should not double-fire trigger"
+        );
 
         assert!(engine.execute("INSERT INTO orders VALUES ('pen')").ok);
         let log2 = engine.execute("SELECT msg FROM log");
@@ -160,7 +184,11 @@ fn test_trigger_wal_and_compact_persistence_and_batch() {
         assert_eq!(show.rows[0][0], "trg_order");
 
         let log = engine.execute("SELECT msg FROM log");
-        assert_eq!(log.rows.len(), 2, "COMPACT replay should not double-fire trigger");
+        assert_eq!(
+            log.rows.len(),
+            2,
+            "COMPACT replay should not double-fire trigger"
+        );
 
         assert!(engine.execute("INSERT INTO orders VALUES ('notebook')").ok);
         let log2 = engine.execute("SELECT msg FROM log");

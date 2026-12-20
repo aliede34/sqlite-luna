@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -431,8 +431,8 @@ fn classify_single_statement(stmt: &str) -> SqlAccessLevel {
                 SqlAccessLevel::Read
             }
         }
-        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "UPSERT" | "BEGIN" | "COMMIT"
-        | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "PREPARE" | "EXECUTE" | "DEALLOCATE" => {
+        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "UPSERT" | "BEGIN" | "COMMIT" | "ROLLBACK"
+        | "SAVEPOINT" | "RELEASE" | "PREPARE" | "EXECUTE" | "DEALLOCATE" => {
             SqlAccessLevel::WriteDml
         }
         _ => SqlAccessLevel::Admin,
@@ -533,11 +533,11 @@ mod tests {
 
         // ReadOnly can only run reads
         assert!(can_execute_sql(Role::ReadOnly, "SELECT * FROM users"));
+        assert!(can_execute_sql(Role::ReadOnly, "-- comment\nSELECT 1"));
         assert!(can_execute_sql(
             Role::ReadOnly,
-            "-- comment\nSELECT 1"
+            "EXPLAIN SELECT * FROM users"
         ));
-        assert!(can_execute_sql(Role::ReadOnly, "EXPLAIN SELECT * FROM users"));
         assert!(can_execute_sql(Role::ReadOnly, "SHOW TABLES"));
         assert!(!can_execute_sql(
             Role::ReadOnly,

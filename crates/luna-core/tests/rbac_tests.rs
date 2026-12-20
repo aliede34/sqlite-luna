@@ -43,7 +43,11 @@ fn test_rbac_sql_commands_and_enforcement() {
     assert_eq!(show.columns, vec!["name", "role", "token"]);
     assert_eq!(show.rows.len(), 3);
     for row in &show.rows {
-        assert!(row[2].contains("..."), "expected masked token, got {}", row[2]);
+        assert!(
+            row[2].contains("..."),
+            "expected masked token, got {}",
+            row[2]
+        );
         assert_ne!(row[2], admin_token);
         assert_ne!(row[2], rw_token);
         assert_ne!(row[2], ro_token);
@@ -86,7 +90,10 @@ fn test_rbac_sql_commands_and_enforcement() {
     // Direct helper sanity check
     assert!(can_execute_sql(Role::Admin, "DROP TABLE extra"));
     assert!(!can_execute_sql(Role::ReadWrite, "DROP TABLE extra"));
-    assert!(!can_execute_sql(Role::ReadOnly, "UPDATE items SET name='x'"));
+    assert!(!can_execute_sql(
+        Role::ReadOnly,
+        "UPDATE items SET name='x'"
+    ));
 
     drop(engine);
     let _ = std::fs::remove_file(&path);
