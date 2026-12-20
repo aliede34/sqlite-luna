@@ -1,4 +1,10 @@
+pub mod audit;
+pub mod hybrid;
 pub mod pager;
+pub mod ttl;
+pub mod rbac;
+pub mod datetime;
+pub mod json_funcs;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -844,6 +850,14 @@ fn matches_where_expr(expr: Option<&WhereExpr>, id: u64, row: &[String]) -> bool
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
 #[derive(Debug, Clone)]
 enum ScalarExpr {
     Id,
@@ -857,10 +871,22 @@ enum ScalarExpr {
     Substr(Box<ScalarExpr>, usize, Option<usize>),
     Coalesce(Vec<ScalarExpr>),
     Concat(Vec<ScalarExpr>),
+    Now,
+    UnixEpoch,
+    DateAdd(Box<ScalarExpr>, Box<ScalarExpr>),
+    DateDiff(Box<ScalarExpr>, Box<ScalarExpr>),
+    BinaryArith {
+        op: ArithOp,
+        left: Box<ScalarExpr>,
+        right: Box<ScalarExpr>,
+    },
     Case {
         branches: Vec<(WhereExpr, ScalarExpr)>,
         else_expr: Option<Box<ScalarExpr>>,
     },
+    JsonExtract(Box<ScalarExpr>, Box<ScalarExpr>),
+    JsonSet(Box<ScalarExpr>, Box<ScalarExpr>, Box<ScalarExpr>),
+    JsonKeys(Box<ScalarExpr>),
 }
 
 fn split_select_alias(raw: &str) -> (&str, Option<String>) {
@@ -900,6 +926,139 @@ fn split_select_alias(raw: &str) -> (&str, Option<String>) {
 
 const MAX_SCALAR_EXPR_DEPTH: usize = 32;
 
+fn find_top_level_arith_op(s: &str) -> Option<(usize, ArithOp)> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth: usize = 0;
+    let mut case_depth: usize = 0;
+    let mut last_add_sub: Option<(usize, ArithOp)> = None;
+    let mut last_mul_div: Option<(usize, ArithOp)> = None;
+
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if paren_depth == 0 {
+            // Track CASE ... END blocks so operators inside CASE aren't split at top level.
+            if b.is_ascii_alphabetic() {
+                let prev_is_ident = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if !prev_is_ident {
+                    if i + 4 <= len
+                        && bytes[i..i + 4].eq_ignore_ascii_case(b"CASE")
+                        && (i + 4 == len
+                            || !(bytes[i + 4].is_ascii_alphanumeric() || bytes[i + 4] == b'_'))
+                    {
+                        case_depth += 1;
+                        i += 4;
+                        continue;
+                    }
+                    if i + 3 <= len
+                        && bytes[i..i + 3].eq_ignore_ascii_case(b"END")
+                        && (i + 3 == len
+                            || !(bytes[i + 3].is_ascii_alphanumeric() || bytes[i + 3] == b'_'))
+                    {
+                        case_depth = case_depth.saturating_sub(1);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            if case_depth == 0 {
+                match b {
+                    b'+' | b'-' => {
+                        // Skip scientific notation exponent signs like 1e-5 or 2.5E+3.
+                        let is_sci = i >= 2
+                            && (bytes[i - 1] == b'e' || bytes[i - 1] == b'E')
+                            && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.');
+                        if !is_sci {
+                            // Find previous non-whitespace byte to distinguish unary vs binary +/-.
+                            let mut prev_idx = i;
+                            while prev_idx > 0 && bytes[prev_idx - 1].is_ascii_whitespace() {
+                                prev_idx -= 1;
+                            }
+                            let is_unary = prev_idx == 0
+                                || matches!(
+                                    bytes[prev_idx - 1],
+                                    b'+' | b'-' | b'*' | b'/' | b'(' | b','
+                                );
+                            if !is_unary {
+                                let op = if b == b'+' {
+                                    ArithOp::Add
+                                } else {
+                                    ArithOp::Sub
+                                };
+                                last_add_sub = Some((i, op));
+                            }
+                        }
+                    }
+                    b'*' => {
+                        last_mul_div = Some((i, ArithOp::Mul));
+                    }
+                    b'/' => {
+                        last_mul_div = Some((i, ArithOp::Div));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+
+    last_add_sub.or(last_mul_div)
+}
+
+fn format_arith_f64(n: f64) -> String {
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        n.to_string()
+    }
+}
+
 fn parse_scalar_expr(
     raw: &str,
     table: &Table,
@@ -921,6 +1080,23 @@ fn parse_scalar_expr_depth(
     if s.is_empty() {
         return Err("Empty SELECT expression".into());
     }
+    if let Some((op_idx, op)) = find_top_level_arith_op(s) {
+        let left_str = s[..op_idx].trim();
+        let right_str = s[op_idx + 1..].trim();
+        if left_str.is_empty() || right_str.is_empty() {
+            return Err(format!("Syntax error in arithmetic expression: '{}'", s));
+        }
+        let (left, _) = parse_scalar_expr_depth(left_str, table, resolver, depth + 1)?;
+        let (right, _) = parse_scalar_expr_depth(right_str, table, resolver, depth + 1)?;
+        return Ok((
+            ScalarExpr::BinaryArith {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            s.to_string(),
+        ));
+    }
     if (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
         || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
     {
@@ -932,6 +1108,27 @@ fn parse_scalar_expr_depth(
     }
     if s.parse::<f64>().is_ok_and(|f| f.is_finite()) {
         return Ok((ScalarExpr::Literal(s.to_string()), s.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix('-') {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            let (inner, _) = parse_scalar_expr_depth(rest, table, resolver, depth + 1)?;
+            return Ok((
+                ScalarExpr::BinaryArith {
+                    op: ArithOp::Sub,
+                    left: Box::new(ScalarExpr::Literal("0".to_string())),
+                    right: Box::new(inner),
+                },
+                s.to_string(),
+            ));
+        }
+    }
+    if let Some(rest) = s.strip_prefix('+') {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            let (inner, _) = parse_scalar_expr_depth(rest, table, resolver, depth + 1)?;
+            return Ok((inner, s.to_string()));
+        }
     }
 
     let upper = s.to_ascii_uppercase();
@@ -1061,6 +1258,49 @@ fn parse_scalar_expr_depth(
                     }
                     return Ok((ScalarExpr::Concat(parsed), s.to_string()));
                 }
+                "JSON_EXTRACT" if args.len() == 2 => {
+                    let (doc, _) = parse_scalar_expr_depth(&args[0], table, resolver, depth + 1)?;
+                    let (key, _) = parse_scalar_expr_depth(&args[1], table, resolver, depth + 1)?;
+                    return Ok((
+                        ScalarExpr::JsonExtract(Box::new(doc), Box::new(key)),
+                        s.to_string(),
+                    ));
+                }
+                "JSON_SET" if args.len() == 3 => {
+                    let (doc, _) = parse_scalar_expr_depth(&args[0], table, resolver, depth + 1)?;
+                    let (key, _) = parse_scalar_expr_depth(&args[1], table, resolver, depth + 1)?;
+                    let (val, _) = parse_scalar_expr_depth(&args[2], table, resolver, depth + 1)?;
+                    return Ok((
+                        ScalarExpr::JsonSet(Box::new(doc), Box::new(key), Box::new(val)),
+                        s.to_string(),
+                    ));
+                }
+                "JSON_KEYS" if args.len() == 1 => {
+                    let (doc, _) = parse_scalar_expr_depth(&args[0], table, resolver, depth + 1)?;
+                    return Ok((ScalarExpr::JsonKeys(Box::new(doc)), s.to_string()));
+                }
+                "NOW" if args.is_empty() => {
+                    return Ok((ScalarExpr::Now, s.to_string()));
+                }
+                "UNIX_EPOCH" if args.is_empty() => {
+                    return Ok((ScalarExpr::UnixEpoch, s.to_string()));
+                }
+                "DATE_ADD" if args.len() == 2 => {
+                    let (ts, _) = parse_scalar_expr_depth(&args[0], table, resolver, depth + 1)?;
+                    let (secs, _) = parse_scalar_expr_depth(&args[1], table, resolver, depth + 1)?;
+                    return Ok((
+                        ScalarExpr::DateAdd(Box::new(ts), Box::new(secs)),
+                        s.to_string(),
+                    ));
+                }
+                "DATE_DIFF" if args.len() == 2 => {
+                    let (t1, _) = parse_scalar_expr_depth(&args[0], table, resolver, depth + 1)?;
+                    let (t2, _) = parse_scalar_expr_depth(&args[1], table, resolver, depth + 1)?;
+                    return Ok((
+                        ScalarExpr::DateDiff(Box::new(t1), Box::new(t2)),
+                        s.to_string(),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1145,6 +1385,43 @@ fn eval_scalar_expr(expr: &ScalarExpr, id: u64, row: &[String]) -> String {
             }
             out
         }
+        ScalarExpr::BinaryArith { op, left, right } => {
+            let lv = eval_scalar_expr(left, id, row);
+            let rv = eval_scalar_expr(right, id, row);
+            let (Ok(l), Ok(r)) = (lv.trim().parse::<f64>(), rv.trim().parse::<f64>()) else {
+                return String::new();
+            };
+            if !l.is_finite() || !r.is_finite() {
+                return String::new();
+            }
+            let res = match op {
+                ArithOp::Add => l + r,
+                ArithOp::Sub => l - r,
+                ArithOp::Mul => l * r,
+                ArithOp::Div => {
+                    if r == 0.0 {
+                        return String::new();
+                    }
+                    l / r
+                }
+            };
+            if !res.is_finite() {
+                return String::new();
+            }
+            format_arith_f64(res)
+        }
+        ScalarExpr::Now => datetime::now_iso8601(),
+        ScalarExpr::UnixEpoch => datetime::unix_epoch_secs(),
+        ScalarExpr::DateAdd(ts, secs) => {
+            let ts_val = eval_scalar_expr(ts, id, row);
+            let secs_val = eval_scalar_expr(secs, id, row);
+            datetime::date_add(&ts_val, &secs_val)
+        }
+        ScalarExpr::DateDiff(t1, t2) => {
+            let v1 = eval_scalar_expr(t1, id, row);
+            let v2 = eval_scalar_expr(t2, id, row);
+            datetime::date_diff(&v1, &v2)
+        }
         ScalarExpr::Case {
             branches,
             else_expr,
@@ -1158,6 +1435,21 @@ fn eval_scalar_expr(expr: &ScalarExpr, id: u64, row: &[String]) -> String {
                 Some(e) => eval_scalar_expr(e, id, row),
                 None => String::new(),
             }
+        }
+        ScalarExpr::JsonExtract(doc, key) => {
+            let d = eval_scalar_expr(doc, id, row);
+            let k = eval_scalar_expr(key, id, row);
+            json_funcs::json_extract(&d, &k)
+        }
+        ScalarExpr::JsonSet(doc, key, val) => {
+            let d = eval_scalar_expr(doc, id, row);
+            let k = eval_scalar_expr(key, id, row);
+            let v = eval_scalar_expr(val, id, row);
+            json_funcs::json_set(&d, &k, &v)
+        }
+        ScalarExpr::JsonKeys(doc) => {
+            let d = eval_scalar_expr(doc, id, row);
+            json_funcs::json_keys(&d)
         }
     }
 }
@@ -1242,6 +1534,28 @@ impl SecondaryIndex {
             }
         }
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn strip_prefix_words_ci<'a>(s: &'a str, words: &[&str]) -> Option<&'a str> {
+    let mut cur = s.trim_start();
+    for word in words {
+        if cur.len() < word.len() {
+            return None;
+        }
+        let (head, tail) = cur.split_at(word.len());
+        if !head.eq_ignore_ascii_case(word) {
+            return None;
+        }
+        if !tail.starts_with(|c: char| c.is_ascii_whitespace()) {
+            return None;
+        }
+        cur = tail.trim_start();
+    }
+    Some(cur)
 }
 
 #[derive(Debug, Clone)]
@@ -1290,6 +1604,13 @@ impl PartialOrd for OrdDist {
 }
 
 impl HnswIndex {
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.id_to_node.clear();
+        self.entry_point = None;
+        self.max_level = 0;
+    }
+
     fn new(name: String, table_name: String, col_name: String, col_idx: usize) -> Self {
         Self {
             name,
@@ -1513,6 +1834,12 @@ struct FtsIndex {
 }
 
 impl FtsIndex {
+    fn clear(&mut self) {
+        self.postings.clear();
+        self.doc_lengths.clear();
+        self.total_len = 0;
+    }
+
     fn build(name: String, table: &Table, col_name: String, col_idx: usize) -> Self {
         let mut idx = Self {
             name,
@@ -2234,6 +2561,16 @@ pub struct Table {
     pub foreign_keys: Vec<ForeignKey>,
     pub rows: ChunkedRows,
     pub next_id: u64,
+    pub row_expirations: HashMap<u64, u64>,
+}
+
+impl Table {
+    #[inline]
+    pub fn is_row_expired(&self, id: u64, now_secs: u64) -> bool {
+        self.row_expirations
+            .get(&id)
+            .is_some_and(|&exp| ttl::is_expired(exp, now_secs))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2432,9 +2769,11 @@ pub struct LunaEngine {
     last_wal_sync_error: Arc<Mutex<Option<String>>>,
     group_commit_scheduled: Arc<std::sync::atomic::AtomicBool>,
     history: Arc<Mutex<Vec<QueryLogEntry>>>,
+    audit_log: Arc<Mutex<audit::AuditLog>>,
     oltp_queries: AtomicU64,
     olap_queries: AtomicU64,
     wal_writes: AtomicU64,
+    rbac_tokens: Arc<RwLock<rbac::TokenStore>>,
 }
 
 impl Drop for LunaEngine {
@@ -2461,6 +2800,84 @@ struct SelectParams<'a> {
     order_str: Option<&'a str>,
     limit_n: Option<usize>,
     offset_m: Option<usize>,
+}
+
+fn split_returning_clause(sql: &str) -> Result<(&str, Option<&str>), String> {
+    if let Some(idx) = find_keyword_outside_quotes(sql, " RETURNING ") {
+        let before = sql[..idx].trim();
+        let ret = sql[idx + 11..].trim();
+        if ret.is_empty() {
+            return Err("Syntax error: expected expression after RETURNING".into());
+        }
+        Ok((before, Some(ret)))
+    } else if sql.to_ascii_uppercase().ends_with(" RETURNING") {
+        Err("Syntax error: expected expression after RETURNING".into())
+    } else {
+        Ok((sql, None))
+    }
+}
+
+enum ReturningPlan {
+    All {
+        columns: Vec<String>,
+    },
+    Exprs {
+        columns: Vec<String>,
+        exprs: Vec<ScalarExpr>,
+    },
+}
+
+fn parse_returning_plan(returning_expr: &str, table: &Table) -> Result<ReturningPlan, String> {
+    let trimmed = returning_expr.trim();
+    if trimmed.is_empty() {
+        return Err("Syntax error: expected expression after RETURNING".into());
+    }
+    if trimmed == "*" {
+        let mut columns = vec!["id".to_string()];
+        columns.extend(table.columns.clone());
+        return Ok(ReturningPlan::All { columns });
+    }
+    let resolver = SingleTableResolver { table };
+    let mut columns = Vec::new();
+    let mut exprs = Vec::new();
+    for item in split_sql_items_top_level(trimmed) {
+        let (expr_str, alias_opt) = split_select_alias(&item);
+        let (expr, default_name) = parse_scalar_expr(expr_str, table, &resolver)?;
+        columns.push(alias_opt.unwrap_or(default_name));
+        exprs.push(expr);
+    }
+    Ok(ReturningPlan::Exprs { columns, exprs })
+}
+
+impl ReturningPlan {
+    fn evaluate(&self, affected: &[(u64, Vec<String>)]) -> (Vec<String>, Vec<Vec<String>>) {
+        match self {
+            ReturningPlan::All { columns } => {
+                let rows = affected
+                    .iter()
+                    .map(|(id, row)| {
+                        let mut out = Vec::with_capacity(row.len() + 1);
+                        out.push(id.to_string());
+                        out.extend(row.iter().cloned());
+                        out
+                    })
+                    .collect();
+                (columns.clone(), rows)
+            }
+            ReturningPlan::Exprs { columns, exprs } => {
+                let rows = affected
+                    .iter()
+                    .map(|(id, row)| {
+                        exprs
+                            .iter()
+                            .map(|e| eval_scalar_expr(e, *id, row))
+                            .collect()
+                    })
+                    .collect();
+                (columns.clone(), rows)
+            }
+        }
+    }
 }
 
 fn estimate_row_bytes(row: &[String]) -> usize {
@@ -2603,9 +3020,11 @@ impl LunaEngine {
             last_wal_sync_error: Arc::new(Mutex::new(None)),
             group_commit_scheduled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             history: Arc::new(Mutex::new(Vec::new())),
+            audit_log: Arc::new(Mutex::new(audit::AuditLog::default())),
             oltp_queries: AtomicU64::new(0),
             olap_queries: AtomicU64::new(0),
             wal_writes: AtomicU64::new(0),
+            rbac_tokens: Arc::new(RwLock::new(rbac::TokenStore::new())),
         };
         engine.replay_wal()?;
         Ok(engine)
@@ -2936,6 +3355,37 @@ impl LunaEngine {
                 message: res.message.clone(),
             });
         }
+        self.record_sql_audit(sql, res);
+    }
+
+    fn record_sql_audit(&self, sql: &str, res: &QueryResult) {
+        if let Some((action, target)) = audit::classify_sql_audit(sql) {
+            self.record_audit_event(current_session_key(), &action, &target, res.ok, &res.message);
+        }
+    }
+
+    pub fn record_audit_event(
+        &self,
+        session_id: u64,
+        action: &str,
+        target: &str,
+        ok: bool,
+        message: &str,
+    ) {
+        if let Ok(mut log) = self.audit_log.lock() {
+            log.record(session_id, action, target, ok, message);
+        }
+    }
+
+    pub fn record_auth_event(&self, session_id: u64, target: &str, ok: bool, message: &str) {
+        self.record_audit_event(session_id, "AUTH", target, ok, message);
+    }
+
+    pub fn get_audit_log(&self, limit: Option<usize>) -> Vec<audit::AuditEntry> {
+        self.audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries(limit)
     }
 
     pub fn execute_in_session(&self, sql: &str, session_id: u64) -> QueryResult {
@@ -2950,10 +3400,56 @@ impl LunaEngine {
         self.execute_batch(sql_batch)
     }
 
+    pub fn authenticate_token(&self, raw_token: &str) -> Option<rbac::Role> {
+        self.rbac_tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .role_for_token(raw_token)
+    }
+
+    pub fn execute_as_role(&self, sql: &str, role: rbac::Role) -> QueryResult {
+        let start = Instant::now();
+        if !rbac::can_execute_sql(role, sql) {
+            return QueryResult {
+                ok: false,
+                engine_core: "RBAC-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!(
+                    "Permission denied: role '{}' is not allowed to execute this statement.",
+                    role.as_str()
+                ),
+            };
+        }
+        self.execute(sql)
+    }
+
+    pub fn execute_with_token(&self, sql: &str, raw_token: &str) -> QueryResult {
+        let start = Instant::now();
+        match self.authenticate_token(raw_token) {
+            Some(role) => self.execute_as_role(sql, role),
+            None => QueryResult {
+                ok: false,
+                engine_core: "RBAC-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: "Authentication failed: invalid or revoked token.".to_string(),
+            },
+        }
+    }
+
     pub fn execute(&self, sql: &str) -> QueryResult {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
+        let has_ttls = self
+            .tables
+            .read()
+            .map(|t| t.values().any(|tbl| !tbl.row_expirations.is_empty()))
+            .unwrap_or(false);
         let is_cacheable = (upper.starts_with("SELECT ") || upper.starts_with("WITH "))
+            && !has_ttls
             && !self.tx_state.lock().map(|tx| tx.active).unwrap_or(true);
         if is_cacheable {
             let start = Instant::now();
@@ -3055,7 +3551,8 @@ impl LunaEngine {
                 || u.starts_with("UPDATE ")
                 || u.starts_with("DELETE ")
                 || u.starts_with("DROP ")
-                || u.starts_with("ALTER ");
+                || u.starts_with("ALTER ")
+                || u.starts_with("TRUNCATE ");
             let is_exec_stmt = u.starts_with("EXECUTE ");
 
             if is_wal_stmt {
@@ -3251,11 +3748,15 @@ impl LunaEngine {
                     .iter()
                     .map(|v| format!("'{}'", v.replace('\'', "''")))
                     .collect();
-                let insert_line = format!(
-                    "@ID={} INSERT INTO {} VALUES ({})",
-                    id,
+                let base_insert = format!(
+                    "INSERT INTO {} VALUES ({})",
                     t.name,
                     quoted.join(", ")
+                );
+                let insert_line = ttl::format_wal_insert(
+                    Some(*id),
+                    t.row_expirations.get(id).copied(),
+                    &base_insert,
                 );
                 buf.push_str(&encode_wal_line(&insert_line, db_key.as_deref()));
                 buf.push('\n');
@@ -3415,9 +3916,38 @@ impl LunaEngine {
             return Ok(vec![format!("BM25 FTS Search on {}", table_name)]);
         }
 
+        if let Some(inner) = hybrid::extract_hybrid_search_inner(trimmed) {
+            let items = split_sql_items_top_level(inner);
+            let table_name = items
+                .first()
+                .map(|s| unquote_sql_val(s))
+                .unwrap_or_default();
+            let vidx = self
+                .vector_indexes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let has_hnsw = vidx.values().any(|idx| idx.table_name == table_name);
+            let fidx = self.fts_indexes.read().unwrap_or_else(|e| e.into_inner());
+            let has_fts = fidx.values().any(|idx| idx.table_name == table_name);
+            let vec_plan = if has_hnsw {
+                "HNSW Vector Index"
+            } else {
+                "Brute-Force Vector Scan"
+            };
+            let fts_plan = if has_fts {
+                "BM25 FTS Index"
+            } else {
+                "BM25 FTS Scan"
+            };
+            return Ok(vec![format!(
+                "Hybrid Search (RRF k=60: {} + {}) on {}",
+                fts_plan, vec_plan, table_name
+            )]);
+        }
+
         if !upper.starts_with("SELECT ") {
             return Err(format!(
-                "EXPLAIN only supports SELECT/VECTOR_SEARCH/FULLTEXT_SEARCH: {}",
+                "EXPLAIN only supports SELECT/VECTOR_SEARCH/FULLTEXT_SEARCH/HYBRID_SEARCH: {}",
                 trimmed
             ));
         }
@@ -3675,6 +4205,7 @@ impl LunaEngine {
         }
         let id_range = where_expr.as_ref().and_then(extract_id_bounds);
 
+        let now_secs = ttl::now_unix_secs();
         let collect_matched_rows_limited = |max_rows: Option<usize>,
                                             reverse_id: bool|
          -> Result<Vec<(u64, &Vec<String>)>, String> {
@@ -3686,6 +4217,9 @@ impl LunaEngine {
                 for (i, id) in ids.iter().enumerate() {
                     if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
                         return Err("Query timeout exceeded".into());
+                    }
+                    if table.is_row_expired(*id, now_secs) {
+                        continue;
                     }
                     if let Some(r) = table.rows.get(id) {
                         out.push((*id, r));
@@ -3699,6 +4233,9 @@ impl LunaEngine {
                     if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
                         return Err("Query timeout exceeded".into());
                     }
+                    if table.is_row_expired(*id, now_secs) {
+                        continue;
+                    }
                     if matches_where_expr(where_expr.as_ref(), *id, vals) {
                         out.push((*id, vals));
                         if max_rows.is_some_and(|m| out.len() >= m) {
@@ -3711,6 +4248,9 @@ impl LunaEngine {
                     if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
                         return Err("Query timeout exceeded".into());
                     }
+                    if table.is_row_expired(*id, now_secs) {
+                        continue;
+                    }
                     if matches_where_expr(where_expr.as_ref(), *id, vals) {
                         out.push((*id, vals));
                         if max_rows.is_some_and(|m| out.len() >= m) {
@@ -3722,6 +4262,9 @@ impl LunaEngine {
                 for (i, (id, vals)) in table.rows.iter().enumerate() {
                     if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
                         return Err("Query timeout exceeded".into());
+                    }
+                    if table.is_row_expired(*id, now_secs) {
+                        continue;
                     }
                     if matches_where_expr(where_expr.as_ref(), *id, vals) {
                         out.push((*id, vals));
@@ -4115,7 +4658,15 @@ impl LunaEngine {
         let select_upper = single_agg_expr.to_ascii_uppercase();
         if select_upper.starts_with("COUNT(") && select_upper.ends_with(')') {
             let count = if where_expr.is_none() {
-                table.rows.len()
+                if table.row_expirations.is_empty() {
+                    table.rows.len()
+                } else {
+                    table
+                        .rows
+                        .iter()
+                        .filter(|(&id, _)| !table.is_row_expired(id, now_secs))
+                        .count()
+                }
             } else {
                 match collect_matched_rows() {
                     Ok(m) => m.len(),
@@ -4385,6 +4936,27 @@ impl LunaEngine {
         };
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
+
+        if let Some(parsed) = rbac::parse_rbac_command(trimmed) {
+            let (ok, columns, rows, message) = match parsed {
+                Ok(cmd) => {
+                    let mut store = self
+                        .rbac_tokens
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    rbac::execute_rbac_command(&mut store, cmd)
+                }
+                Err(e) => (false, vec![], vec![], e),
+            };
+            return QueryResult {
+                ok,
+                engine_core: "RBAC-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns,
+                rows,
+                message,
+            };
+        }
 
         if upper.starts_with("WITH ") {
             let rest = trimmed[5..].trim();
@@ -5304,6 +5876,174 @@ impl LunaEngine {
             };
         }
 
+        if let Some(inner) = hybrid::extract_hybrid_search_inner(trimmed) {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let args = match hybrid::parse_hybrid_search_args(inner) {
+                Ok(a) => a,
+                Err(msg) => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: msg,
+                    };
+                }
+            };
+
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let Some(table) = tables.get(&args.table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", args.table_name),
+                };
+            };
+
+            let timeout_ms = read_query_timeout_ms();
+            let fetch_k = if args.top_k == 0 {
+                0
+            } else {
+                args.top_k
+                    .saturating_mul(4)
+                    .max(50)
+                    .min(table.rows.len().max(1))
+            };
+
+            let bm25_scored: Vec<(f64, u64)> = if fetch_k == 0 || args.text_query.trim().is_empty()
+            {
+                Vec::new()
+            } else {
+                let fts_indexes = self.fts_indexes.read().unwrap_or_else(|e| e.into_inner());
+                let fts_opt = fts_indexes
+                    .values()
+                    .find(|idx| idx.table_name == args.table_name);
+                if let Some(fts) = fts_opt {
+                    let res = fts.search(&args.text_query, fetch_k);
+                    if is_timed_out(start, timeout_ms) {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLAP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: "Query timeout exceeded".into(),
+                        };
+                    }
+                    res
+                } else {
+                    let mut temp_fts = FtsIndex {
+                        name: String::new(),
+                        table_name: table.name.clone(),
+                        col_name: String::new(),
+                        col_idx: 0,
+                        postings: HashMap::new(),
+                        doc_lengths: HashMap::new(),
+                        total_len: 0,
+                    };
+                    for (i, (&id, row)) in table.rows.iter().enumerate() {
+                        if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLAP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: "Query timeout exceeded".into(),
+                            };
+                        }
+                        temp_fts.insert_doc(id, &row.join(" "));
+                    }
+                    temp_fts.search(&args.text_query, fetch_k)
+                }
+            };
+
+            let vec_scored: Vec<(f64, u64)> = if fetch_k == 0 {
+                Vec::new()
+            } else {
+                let vec_indexes = self
+                    .vector_indexes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let hnsw_opt = vec_indexes
+                    .values()
+                    .find(|idx| idx.table_name == args.table_name);
+                if let Some(hnsw) = hnsw_opt {
+                    let res = hnsw.search(&args.query_vec, fetch_k);
+                    if is_timed_out(start, timeout_ms) {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLAP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: "Query timeout exceeded".into(),
+                        };
+                    }
+                    res
+                } else {
+                    let mut brute: Vec<(f64, u64)> = Vec::new();
+                    for (i, (&id, vals)) in table.rows.iter().enumerate() {
+                        if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLAP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: "Query timeout exceeded".into(),
+                            };
+                        }
+                        let mut best_sim = -1.0f64;
+                        for cell in vals {
+                            if let Some(v) = parse_vec(cell) {
+                                let sim = cosine_sim(&args.query_vec, &v);
+                                if sim > best_sim {
+                                    best_sim = sim;
+                                }
+                            }
+                        }
+                        if best_sim >= -0.99 {
+                            brute.push((best_sim, id));
+                        }
+                    }
+                    brute.sort_by(|a, b| {
+                        b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    brute.truncate(fetch_k);
+                    brute
+                }
+            };
+
+            let fused = hybrid::rrf_fuse(&bm25_scored, &vec_scored, args.top_k, hybrid::RRF_K);
+
+            let mut cols = vec!["id".to_string(), "rrf_score".to_string()];
+            cols.extend(table.columns.clone());
+            let rows: Vec<Vec<String>> = fused
+                .into_iter()
+                .filter_map(|cand| {
+                    table.rows.get(&cand.id).map(|vals| {
+                        let mut r = vec![cand.id.to_string(), format!("{:.6}", cand.rrf_score)];
+                        r.extend(vals.clone());
+                        r
+                    })
+                })
+                .collect();
+            let cnt = rows.len();
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: cols,
+                rows,
+                message: format!("{} hybrid match(es) returned.", cnt),
+            };
+        }
+
         if upper == "COMPACT" || upper == "CHECKPOINT" {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             let _guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5495,6 +6235,37 @@ impl LunaEngine {
                     };
                 }
             }
+        }
+
+        match audit::parse_show_audit_log_limit(trimmed) {
+            Ok(Some(limit)) => {
+                self.olap_queries.fetch_add(1, Ordering::Relaxed);
+                let entries = self.get_audit_log(limit);
+                let count = entries.len();
+                return QueryResult {
+                    ok: true,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: audit::AUDIT_LOG_COLUMNS
+                        .iter()
+                        .map(|c| (*c).to_string())
+                        .collect(),
+                    rows: audit::audit_entries_to_rows(&entries),
+                    message: format!("Returned {} audit log entries.", count),
+                };
+            }
+            Err(msg) => {
+                self.olap_queries.fetch_add(1, Ordering::Relaxed);
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: msg,
+                };
+            }
+            Ok(None) => {}
         }
 
         if upper == "SHOW PAGER STATS" {
@@ -6285,7 +7056,13 @@ impl LunaEngine {
                     message: e,
                 };
             }
-            let rest = trimmed[13..].trim();
+            let rest_raw = trimmed[13..].trim();
+            let (if_not_exists, rest) =
+                if let Some(after) = strip_prefix_words_ci(rest_raw, &["IF", "NOT", "EXISTS"]) {
+                    (true, after)
+                } else {
+                    (false, rest_raw)
+                };
             let Some(paren_idx) = rest.find('(') else {
                 return QueryResult {
                     ok: false,
@@ -6402,6 +7179,16 @@ impl LunaEngine {
 
             let mut tables = self.tables.write().unwrap();
             if tables.contains_key(&table_name) {
+                if if_not_exists {
+                    return QueryResult {
+                        ok: true,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Table '{}' already exists (skipped).", table_name),
+                    };
+                }
                 return QueryResult {
                     ok: false,
                     engine_core: "OLTP-Core",
@@ -6420,6 +7207,7 @@ impl LunaEngine {
                     foreign_keys,
                     rows: ChunkedRows::new(),
                     next_id: 1,
+                    row_expirations: HashMap::new(),
                 }),
             );
             drop(tables);
@@ -6443,7 +7231,7 @@ impl LunaEngine {
             };
         }
 
-        if upper.starts_with("INSERT INTO ") || upper.starts_with("@ID=") {
+        if let Some(prune_res) = ttl::parse_prune_expired(trimmed) {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             if let Err(e) = self.ensure_can_write(trimmed, write_wal) {
                 return QueryResult {
@@ -6455,43 +7243,179 @@ impl LunaEngine {
                     message: e,
                 };
             }
-            let (explicit_id, insert_sql) = if upper.starts_with("@ID=") {
-                let after_at = &trimmed[4..];
-                let Some(ws_idx) = after_at.find(char::is_whitespace) else {
+            let target_table = match prune_res {
+                Ok(t) => t,
+                Err(msg) => {
                     return QueryResult {
                         ok: false,
                         engine_core: "OLTP-Core",
                         elapsed_us: start.elapsed().as_micros(),
                         columns: vec![],
                         rows: vec![],
-                        message: "Syntax error: invalid @ID prefix".into(),
-                    };
-                };
-                let Ok(parsed_id) = after_at[..ws_idx].parse::<u64>() else {
-                    return QueryResult {
-                        ok: false,
-                        engine_core: "OLTP-Core",
-                        elapsed_us: start.elapsed().as_micros(),
-                        columns: vec![],
-                        rows: vec![],
-                        message: "Syntax error: invalid @ID number".into(),
-                    };
-                };
-                let rest_sql = after_at[ws_idx..].trim();
-                if !rest_sql.to_ascii_uppercase().starts_with("INSERT INTO ") {
-                    return QueryResult {
-                        ok: false,
-                        engine_core: "OLTP-Core",
-                        elapsed_us: start.elapsed().as_micros(),
-                        columns: vec![],
-                        rows: vec![],
-                        message: "Syntax error: @ID must precede INSERT INTO".into(),
+                        message: msg,
                     };
                 }
-                (Some(parsed_id), rest_sql)
-            } else {
-                (None, trimmed)
             };
+            let now_secs = ttl::now_unix_secs();
+            let mut tables = self.tables.write().unwrap();
+            let table_names: Vec<String> = if let Some(ref tname) = target_table {
+                if !tables.contains_key(tname) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Table '{}' not found", tname),
+                    };
+                }
+                vec![tname.clone()]
+            } else {
+                tables.keys().cloned().collect()
+            };
+
+            let mut removed_by_table: Vec<(String, Vec<(u64, Vec<String>)>)> = Vec::new();
+            let mut total_pruned = 0usize;
+            for tname in table_names {
+                let expired_ids: Vec<u64> = tables
+                    .get(&tname)
+                    .map(|t| {
+                        t.row_expirations
+                            .iter()
+                            .filter(|(_, &exp)| ttl::is_expired(exp, now_secs))
+                            .map(|(&id, _)| id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if expired_ids.is_empty() {
+                    continue;
+                }
+                let table = Arc::make_mut(tables.get_mut(&tname).unwrap());
+                let mut removed_rows = Vec::with_capacity(expired_ids.len());
+                for id in expired_ids {
+                    table.row_expirations.remove(&id);
+                    if let Some(row) = table.rows.remove(&id) {
+                        removed_rows.push((id, row));
+                    }
+                }
+                total_pruned += removed_rows.len();
+                if !removed_rows.is_empty() {
+                    removed_by_table.push((tname, removed_rows));
+                }
+            }
+            drop(tables);
+
+            if !removed_by_table.is_empty() {
+                {
+                    let mut sec = self
+                        .secondary_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (tname, rows) in &removed_by_table {
+                        for idx in sec.values_mut() {
+                            if &idx.table_name == tname {
+                                for (id, row) in rows {
+                                    idx.remove_row(*id, row);
+                                }
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut vidx = self
+                        .vector_indexes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (tname, rows) in &removed_by_table {
+                        for idx in vidx.values_mut() {
+                            if &idx.table_name == tname {
+                                for (id, _) in rows {
+                                    idx.remove(*id);
+                                }
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut fidx = self.fts_indexes.write().unwrap_or_else(|e| e.into_inner());
+                    for (tname, rows) in &removed_by_table {
+                        for idx in fidx.values_mut() {
+                            if &idx.table_name == tname {
+                                for (id, row) in rows {
+                                    let text =
+                                        row.get(idx.col_idx).map(|s| s.as_str()).unwrap_or("");
+                                    idx.remove_doc(*id, text);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Pruned {} expired row(s).", total_pruned),
+            };
+        }
+
+        if upper.starts_with("INSERT INTO ")
+            || upper.starts_with("@ID=")
+            || upper.starts_with("@EXPIRES=")
+        {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = self.ensure_can_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: e,
+                };
+            }
+            let (explicit_id, explicit_expires, raw_insert_sql) =
+                match ttl::parse_insert_prefixes(trimmed) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: msg,
+                        };
+                    }
+                };
+            let (insert_sql, ttl_secs) = match ttl::strip_ttl_clause(raw_insert_sql) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: msg,
+                    };
+                }
+            };
+            let row_expires_at =
+                explicit_expires.or_else(|| ttl_secs.map(|s| ttl::now_unix_secs().saturating_add(s)));
 
             let rest = insert_sql[12..].trim();
             let Some(val_idx) = find_keyword_outside_quotes(rest, "VALUES") else {
@@ -6518,7 +7442,20 @@ impl LunaEngine {
                 (before_values.to_string(), None)
             };
 
-            let after_values = rest[val_idx + 6..].trim();
+            let (after_values, returning_expr) =
+                match split_returning_clause(rest[val_idx + 6..].trim()) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: msg,
+                        };
+                    }
+                };
             let on_conflict_pos = find_keyword_outside_quotes(after_values, " ON CONFLICT");
             let (vals_part, on_conflict_spec) = if let Some(oc_pos) = on_conflict_pos {
                 let vp = after_values[..oc_pos].trim();
@@ -6571,7 +7508,7 @@ impl LunaEngine {
             let values = split_sql_values(vals_raw);
 
             let mut tables = self.tables.write().unwrap();
-            let row_values = {
+            let (row_values, returning_plan) = {
                 let Some(table) = tables.get(&table_name) else {
                     return QueryResult {
                         ok: false,
@@ -6581,6 +7518,23 @@ impl LunaEngine {
                         rows: vec![],
                         message: format!("Table '{}' not found", table_name),
                     };
+                };
+
+                let returning_plan = match returning_expr {
+                    Some(ret) => match parse_returning_plan(ret, table) {
+                        Ok(plan) => Some(plan),
+                        Err(msg) => {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLTP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: msg,
+                            };
+                        }
+                    },
+                    None => None,
                 };
 
                 let mut rv = if let Some(tcols) = target_cols {
@@ -6626,7 +7580,7 @@ impl LunaEngine {
                 while rv.len() < table.columns.len() {
                     rv.push(String::new());
                 }
-                rv
+                (rv, returning_plan)
             };
 
             // Handle ON CONFLICT (...) DO UPDATE SET ...
@@ -6756,12 +7710,16 @@ impl LunaEngine {
                             message: format!("WAL commit error: {}", e),
                         };
                     }
+                    let (columns, rows) = match &returning_plan {
+                        Some(plan) => plan.evaluate(&[(existing_id, updated_row)]),
+                        None => (vec![], vec![]),
+                    };
                     return QueryResult {
                         ok: true,
                         engine_core: "OLTP-Core",
                         elapsed_us: start.elapsed().as_micros(),
-                        columns: vec![],
-                        rows: vec![],
+                        columns,
+                        rows,
                         message: format!(
                             "Upserted (updated) row id={} in '{}'.",
                             existing_id, table_name
@@ -6806,6 +7764,9 @@ impl LunaEngine {
                 nid
             };
             table.rows.insert(id, row_values.clone());
+            if let Some(exp) = row_expires_at {
+                table.row_expirations.insert(id, exp);
+            }
             drop(tables);
 
             // Update indexes
@@ -6848,7 +7809,8 @@ impl LunaEngine {
                 }
             }
 
-            if let Err(e) = self.commit_write(trimmed, write_wal) {
+            let wal_sql = ttl::format_wal_insert(explicit_id, row_expires_at, insert_sql);
+            if let Err(e) = self.commit_write(&wal_sql, write_wal) {
                 return QueryResult {
                     ok: false,
                     engine_core: "OLTP-Core",
@@ -6858,12 +7820,16 @@ impl LunaEngine {
                     message: format!("WAL commit error: {}", e),
                 };
             }
+            let (columns, rows) = match &returning_plan {
+                Some(plan) => plan.evaluate(&[(id, row_values)]),
+                None => (vec![], vec![]),
+            };
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
                 elapsed_us: start.elapsed().as_micros(),
-                columns: vec![],
-                rows: vec![],
+                columns,
+                rows,
                 message: format!("Inserted row id={} into '{}'.", id, table_name),
             };
         }
@@ -7396,6 +8362,7 @@ impl LunaEngine {
                     foreign_keys: Vec::new(),
                     rows: vrows,
                     next_id: 1,
+                    row_expirations: HashMap::new(),
                 };
                 let tables_guard = self.tables.read().unwrap_or_else(|e| e.into_inner());
                 let params = SelectParams {
@@ -7457,7 +8424,19 @@ impl LunaEngine {
                     message: e,
                 };
             }
-            let rest = trimmed[12..].trim();
+            let (rest, returning_expr) = match split_returning_clause(trimmed[12..].trim()) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: msg,
+                    };
+                }
+            };
             let (table_name, where_str) =
                 if let Some(w_idx) = find_keyword_outside_quotes(rest, " WHERE ") {
                     (
@@ -7468,7 +8447,7 @@ impl LunaEngine {
                     (rest.to_string(), None)
                 };
             let mut tables = self.tables.write().unwrap();
-            let to_remove: Vec<(u64, Vec<String>)> = {
+            let (to_remove, returning_plan): (Vec<(u64, Vec<String>)>, Option<ReturningPlan>) = {
                 let Some(table) = tables.get(&table_name) else {
                     return QueryResult {
                         ok: false,
@@ -7478,6 +8457,22 @@ impl LunaEngine {
                         rows: vec![],
                         message: format!("Table '{}' not found", table_name),
                     };
+                };
+                let returning_plan = match returning_expr {
+                    Some(ret) => match parse_returning_plan(ret, table) {
+                        Ok(plan) => Some(plan),
+                        Err(msg) => {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLTP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: msg,
+                            };
+                        }
+                    },
+                    None => None,
                 };
                 let resolver = SingleTableResolver { table };
                 let sub_eval = |sub: &str| self.eval_subquery_values(sub, &tables);
@@ -7500,12 +8495,13 @@ impl LunaEngine {
                     None => None,
                 };
 
-                table
+                let rows = table
                     .rows
                     .iter()
                     .filter(|(id, vals)| matches_where_expr(where_expr.as_ref(), **id, vals))
                     .map(|(id, vals)| (*id, vals.clone()))
-                    .collect()
+                    .collect();
+                (rows, returning_plan)
             };
             // Check incoming FOREIGN KEY references before deleting parent rows
             if !to_remove.is_empty() {
@@ -7569,6 +8565,7 @@ impl LunaEngine {
                 let table = Arc::make_mut(tables.get_mut(&table_name).unwrap());
                 for (id, _) in &to_remove {
                     table.rows.remove(id);
+                    table.row_expirations.remove(id);
                 }
             }
             drop(tables);
@@ -7623,12 +8620,16 @@ impl LunaEngine {
                     message: format!("WAL commit error: {}", e),
                 };
             }
+            let (columns, rows) = match &returning_plan {
+                Some(plan) => plan.evaluate(&to_remove),
+                None => (vec![], vec![]),
+            };
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
                 elapsed_us: start.elapsed().as_micros(),
-                columns: vec![],
-                rows: vec![],
+                columns,
+                rows,
                 message: format!("Deleted {} row(s) from '{}'.", removed, table_name),
             };
         }
@@ -7645,9 +8646,26 @@ impl LunaEngine {
                     message: e,
                 };
             }
-            let table_name = trimmed[11..].trim().to_string();
+            let rest_raw = trimmed[11..].trim();
+            let (if_exists, table_name_str) =
+                if let Some(after) = strip_prefix_words_ci(rest_raw, &["IF", "EXISTS"]) {
+                    (true, after)
+                } else {
+                    (false, rest_raw)
+                };
+            let table_name = table_name_str.trim().to_string();
             let mut tables = self.tables.write().unwrap();
             if !tables.contains_key(&table_name) {
+                if if_exists {
+                    return QueryResult {
+                        ok: true,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!("Table '{}' does not exist (skipped).", table_name),
+                    };
+                }
                 return QueryResult {
                     ok: false,
                     engine_core: "OLTP-Core",
@@ -7712,6 +8730,155 @@ impl LunaEngine {
             };
         }
 
+        if upper.starts_with("TRUNCATE TABLE ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = self.ensure_can_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: e,
+                };
+            }
+            let table_name = trimmed[15..].trim().to_string();
+            if table_name.is_empty() {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected table name in TRUNCATE TABLE".into(),
+                };
+            }
+            let mut tables = self.tables.write().unwrap();
+            let Some(parent_tbl) = tables.get(&table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", table_name),
+                };
+            };
+            let removed = parent_tbl.rows.len();
+            if removed > 0 {
+                let parent_cols = parent_tbl.columns.clone();
+                let parent_rows: Vec<(u64, Vec<String>)> = parent_tbl
+                    .rows
+                    .iter()
+                    .map(|(id, vals)| (*id, vals.clone()))
+                    .collect();
+                for (child_name, child_tbl) in tables.iter() {
+                    if child_name == &table_name {
+                        continue;
+                    }
+                    for fk in &child_tbl.foreign_keys {
+                        if !fk.ref_table.eq_ignore_ascii_case(&table_name) {
+                            continue;
+                        }
+                        let ref_col_idx = if fk.ref_col.eq_ignore_ascii_case("id") {
+                            None
+                        } else {
+                            parent_cols
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(&fk.ref_col))
+                        };
+                        let Some(child_col_idx) = child_tbl
+                            .columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(&fk.col_name))
+                        else {
+                            continue;
+                        };
+                        let deleting_vals: HashSet<String> = parent_rows
+                            .iter()
+                            .map(|(id, vals)| match ref_col_idx {
+                                None => id.to_string(),
+                                Some(idx) => vals.get(idx).cloned().unwrap_or_default(),
+                            })
+                            .filter(|v| !v.is_empty())
+                            .collect();
+                        let referenced = child_tbl.rows.values().any(|crow| {
+                            crow.get(child_col_idx)
+                                .map(|v| !v.is_empty() && deleting_vals.contains(v))
+                                .unwrap_or(false)
+                        });
+                        if referenced {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLTP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: format!(
+                                    "FOREIGN KEY constraint failed: rows in '{}' are referenced by '{}.{}'",
+                                    table_name, child_name, fk.col_name
+                                ),
+                            };
+                        }
+                    }
+                }
+            }
+            let table = Arc::make_mut(tables.get_mut(&table_name).unwrap());
+            table.rows = ChunkedRows::new();
+            table.next_id = 1;
+            drop(tables);
+
+            {
+                let mut sec = self
+                    .secondary_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for idx in sec.values_mut() {
+                    if idx.table_name == table_name {
+                        idx.clear();
+                    }
+                }
+            }
+            {
+                let mut vidx = self
+                    .vector_indexes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for idx in vidx.values_mut() {
+                    if idx.table_name == table_name {
+                        idx.clear();
+                    }
+                }
+            }
+            {
+                let mut fidx = self.fts_indexes.write().unwrap_or_else(|e| e.into_inner());
+                for idx in fidx.values_mut() {
+                    if idx.table_name == table_name {
+                        idx.clear();
+                    }
+                }
+            }
+
+            if let Err(e) = self.commit_write(trimmed, write_wal) {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("WAL commit error: {}", e),
+                };
+            }
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Truncated '{}' ({} row(s) removed).", table_name, removed),
+            };
+        }
+
         if upper.starts_with("UPDATE ") {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             if let Err(e) = self.ensure_can_write(trimmed, write_wal) {
@@ -7736,7 +8903,20 @@ impl LunaEngine {
                 };
             };
             let table_name = rest[..set_idx].trim().to_string();
-            let after_set = rest[set_idx + 5..].trim();
+            let (after_set, returning_expr) =
+                match split_returning_clause(rest[set_idx + 5..].trim()) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: msg,
+                        };
+                    }
+                };
             let (assign_part, where_str) =
                 if let Some(w_idx) = find_keyword_outside_quotes(after_set, " WHERE ") {
                     (
@@ -7748,10 +8928,11 @@ impl LunaEngine {
                 };
             let mut kv = assign_part.splitn(2, '=');
             let col_name = kv.next().unwrap_or("").trim();
-            let new_val = unquote_sql_val(kv.next().unwrap_or(""));
+            let raw_rhs = kv.next().unwrap_or("").trim();
+            let new_val = unquote_sql_val(raw_rhs);
 
             let mut tables = self.tables.write().unwrap();
-            let (col_idx, updated_rows) = {
+            let (col_idx, updated_rows, returning_plan) = {
                 let Some(table) = tables.get(&table_name) else {
                     return QueryResult {
                         ok: false,
@@ -7761,6 +8942,22 @@ impl LunaEngine {
                         rows: vec![],
                         message: format!("Table '{}' not found", table_name),
                     };
+                };
+                let returning_plan = match returning_expr {
+                    Some(ret) => match parse_returning_plan(ret, table) {
+                        Ok(plan) => Some(plan),
+                        Err(msg) => {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLTP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: msg,
+                            };
+                        }
+                    },
+                    None => None,
                 };
                 let Some(col_idx) = table
                     .columns
@@ -7777,6 +8974,33 @@ impl LunaEngine {
                     };
                 };
                 let resolver = SingleTableResolver { table };
+                let is_quoted_lit = (raw_rhs.starts_with('\'')
+                    && raw_rhs.ends_with('\'')
+                    && raw_rhs.len() >= 2)
+                    || (raw_rhs.starts_with('"')
+                        && raw_rhs.ends_with('"')
+                        && raw_rhs.len() >= 2);
+                let rhs_expr = if !is_quoted_lit
+                    && (find_top_level_arith_op(raw_rhs).is_some()
+                        || (raw_rhs.contains('(') && raw_rhs.ends_with(')'))
+                        || (raw_rhs.starts_with('-') && raw_rhs.parse::<f64>().is_err()))
+                {
+                    match parse_scalar_expr(raw_rhs, table, &resolver) {
+                        Ok((e, _)) => Some(e),
+                        Err(msg) => {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLTP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: msg,
+                            };
+                        }
+                    }
+                } else {
+                    None
+                };
                 let sub_eval = |sub: &str| self.eval_subquery_values(sub, &tables);
                 let where_expr = match where_str {
                     Some(cond) => {
@@ -7802,7 +9026,10 @@ impl LunaEngine {
                     if matches_where_expr(where_expr.as_ref(), id, row) && col_idx < row.len() {
                         let old_row = row.clone();
                         let mut new_row = row.clone();
-                        new_row[col_idx] = new_val.clone();
+                        new_row[col_idx] = match &rhs_expr {
+                            Some(expr) => eval_scalar_expr(expr, id, row),
+                            None => new_val.clone(),
+                        };
                         if let Err(msg) =
                             validate_row_constraints(&tables, &table_name, &new_row, Some(id))
                         {
@@ -7818,7 +9045,7 @@ impl LunaEngine {
                         candidates.push((id, old_row, new_row));
                     }
                 }
-                (col_idx, candidates)
+                (col_idx, candidates, returning_plan)
             };
             let updated = updated_rows.len();
             if !updated_rows.is_empty() {
@@ -7889,12 +9116,22 @@ impl LunaEngine {
                     message: format!("WAL commit error: {}", e),
                 };
             }
+            let (columns, rows) = match &returning_plan {
+                Some(plan) => {
+                    let affected: Vec<(u64, Vec<String>)> = updated_rows
+                        .into_iter()
+                        .map(|(id, _, new_row)| (id, new_row))
+                        .collect();
+                    plan.evaluate(&affected)
+                }
+                None => (vec![], vec![]),
+            };
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
                 elapsed_us: start.elapsed().as_micros(),
-                columns: vec![],
-                rows: vec![],
+                columns,
+                rows,
                 message: format!("Updated {} row(s) in '{}'.", updated, table_name),
             };
         }
