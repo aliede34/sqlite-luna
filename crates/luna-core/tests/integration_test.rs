@@ -1735,3 +1735,85 @@ fn test_row_level_ttl_expiration_prune_and_wal_reopen() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_default_and_check_constraints_with_compact_wal() {
+    let tmp = TempDb::new("luna_test_default_check");
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+
+        // Invalid CHECK expression should fail at CREATE TABLE time
+        let bad_create = eng.execute("CREATE TABLE bad_t (age CHECK (nonexistent > 0))");
+        assert!(!bad_create.ok);
+
+        let created = eng.execute(
+            "CREATE TABLE accounts (name NOT NULL, role DEFAULT 'member', age DEFAULT 18 CHECK (age >= 18 AND age <= 120), status DEFAULT 'active' CHECK (status IN ('active', 'suspended')))",
+        );
+        assert!(created.ok, "CREATE TABLE failed: {}", created.message);
+
+        // Omitted columns get DEFAULT values
+        let r1 = eng.execute("INSERT INTO accounts (name) VALUES ('Alice')");
+        assert!(r1.ok, "INSERT with omitted cols failed: {}", r1.message);
+
+        // Explicit DEFAULT keyword and empty string get DEFAULT values
+        let r2 = eng.execute("INSERT INTO accounts VALUES ('Bob', DEFAULT, 25, '')");
+        assert!(r2.ok, "INSERT with DEFAULT keyword failed: {}", r2.message);
+
+        // Verify defaulted values
+        let sel = eng.execute("SELECT name, role, age, status FROM accounts ORDER BY name ASC");
+        assert!(sel.ok);
+        assert_eq!(
+            sel.rows,
+            vec![
+                vec!["Alice", "member", "18", "active"],
+                vec!["Bob", "member", "25", "active"],
+            ]
+        );
+
+        // CHECK violation on INSERT (age < 18)
+        let bad_age = eng.execute("INSERT INTO accounts VALUES ('Kid', 'guest', 12, 'active')");
+        assert!(!bad_age.ok);
+        assert!(bad_age.message.contains("CHECK constraint failed"));
+
+        // CHECK violation on INSERT (status not in allowed set)
+        let bad_status =
+            eng.execute("INSERT INTO accounts VALUES ('Mallory', 'guest', 30, 'banned')");
+        assert!(!bad_status.ok);
+        assert!(bad_status.message.contains("CHECK constraint failed"));
+
+        // CHECK violation on UPDATE leaves row unchanged
+        let bad_upd = eng.execute("UPDATE accounts SET age = 10 WHERE name = 'Bob'");
+        assert!(!bad_upd.ok);
+        assert!(bad_upd.message.contains("CHECK constraint failed"));
+        let bob_age = eng.execute("SELECT age FROM accounts WHERE name = 'Bob'");
+        assert_eq!(bob_age.rows, vec![vec!["25"]]);
+
+        // Valid UPDATE passes CHECK
+        let ok_upd = eng.execute("UPDATE accounts SET status = 'suspended' WHERE name = 'Bob'");
+        assert!(ok_upd.ok, "valid UPDATE failed: {}", ok_upd.message);
+
+        // COMPACT must preserve DEFAULT and CHECK constraints
+        let cmp = eng.execute("COMPACT");
+        assert!(cmp.ok, "COMPACT failed: {}", cmp.message);
+    }
+
+    // Reopen from compacted WAL and verify DEFAULT + CHECK still enforced
+    let eng2 = LunaEngine::open(&tmp.db).expect("reopen failed");
+    let r3 = eng2.execute("INSERT INTO accounts (name) VALUES ('Carol')");
+    assert!(r3.ok, "post-COMPACT INSERT with DEFAULT failed: {}", r3.message);
+
+    let carol = eng2.execute("SELECT name, role, age, status FROM accounts WHERE name = 'Carol'");
+    assert_eq!(carol.rows, vec![vec!["Carol", "member", "18", "active"]]);
+
+    let bad_after_reopen =
+        eng2.execute("INSERT INTO accounts VALUES ('Dave', 'admin', 150, 'active')");
+    assert!(!bad_after_reopen.ok);
+    assert!(bad_after_reopen.message.contains("CHECK constraint failed"));
+
+    let bad_upd_after_reopen =
+        eng2.execute("UPDATE accounts SET status = 'deleted' WHERE name = 'Carol'");
+    assert!(!bad_upd_after_reopen.ok);
+    assert!(bad_upd_after_reopen
+        .message
+        .contains("CHECK constraint failed"));
+}
