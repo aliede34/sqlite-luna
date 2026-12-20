@@ -6941,6 +6941,11 @@ impl LunaEngine {
                     .unwrap_or_else(|e| e.into_inner());
                 *dst = std::mem::take(&mut *src);
             }
+            {
+                let mut dst = self.triggers.write().unwrap_or_else(|e| e.into_inner());
+                let mut src = staging.triggers.write().unwrap_or_else(|e| e.into_inner());
+                *dst = std::mem::take(&mut *src);
+            }
             drop(_guard);
             self.record_mvcc_version();
 
