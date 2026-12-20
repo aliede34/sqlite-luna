@@ -1563,3 +1563,74 @@ fn test_distinct_limit_aggregate_aliases_and_batch_execute_wal() {
     let eng2 = LunaEngine::open(&tmp.db).expect("reopen failed");
     assert_eq!(eng2.execute("SELECT COUNT(*) FROM d").rows[0][0], "5");
 }
+
+#[test]
+fn test_hybrid_search_rrf_bm25_and_hnsw() {
+    let tmp = TempDb::new("luna_hybrid_search_rrf");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+
+    assert!(eng.execute("CREATE TABLE kb (title, body, emb)").ok);
+    // Row 1: strong BM25 match only ("rust database engine"), opposite vector
+    assert!(eng
+        .execute("INSERT INTO kb VALUES ('bm25_only', 'rust database engine storage', '[-1.0, 0.0, 0.0]')")
+        .ok);
+    // Row 2: strong vector match only, unrelated text
+    assert!(eng
+        .execute("INSERT INTO kb VALUES ('vec_only', 'bananas and tropical fruit', '[1.0, 0.0, 0.0]')")
+        .ok);
+    // Row 3: matches BOTH BM25 ("rust database") AND vector ([0.98, 0.2, 0.0]) -> should win RRF!
+    assert!(eng
+        .execute("INSERT INTO kb VALUES ('hybrid_winner', 'rust database vector search', '[0.98, 0.2, 0.0]')")
+        .ok);
+    // Row 4: weak match on both
+    assert!(eng
+        .execute("INSERT INTO kb VALUES ('weak', 'unrelated document', '[0.0, 0.0, 1.0]')")
+        .ok);
+
+    // Fallback path (no explicit FTS or HNSW index yet)
+    let fallback = eng.execute("HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
+    assert!(fallback.ok, "fallback HYBRID_SEARCH failed: {}", fallback.message);
+    assert_eq!(fallback.columns, vec!["id", "rrf_score", "title", "body", "emb"]);
+    assert_eq!(fallback.rows.len(), 3);
+    assert_eq!(fallback.rows[0][2], "hybrid_winner");
+
+    let explain_scan = eng.execute("EXPLAIN HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
+    assert!(explain_scan.ok, "EXPLAIN fallback failed: {}", explain_scan.message);
+    assert!(explain_scan.rows[0][0].contains("RRF k=60"));
+
+    // Create explicit BM25 FTS index and HNSW vector index
+    assert!(eng.execute("CREATE FTS INDEX idx_kb_fts ON kb (body)").ok);
+    assert!(eng.execute("CREATE VECTOR INDEX idx_kb_vec ON kb (emb)").ok);
+
+    let explain_idx = eng.execute("EXPLAIN SELECT HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
+    assert!(explain_idx.ok, "EXPLAIN indexed failed: {}", explain_idx.message);
+    assert!(explain_idx.rows[0][0].contains("BM25 FTS Index"));
+    assert!(explain_idx.rows[0][0].contains("HNSW Vector Index"));
+
+    // Direct HYBRID_SEARCH(...)
+    let direct = eng.execute("HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
+    assert!(direct.ok, "indexed HYBRID_SEARCH failed: {}", direct.message);
+    assert_eq!(direct.rows.len(), 3);
+    assert_eq!(direct.rows[0][2], "hybrid_winner");
+
+    // Verify RRF score for winner is strictly greater than single-signal max (1/61 ≈ 0.016393)
+    let top_rrf: f64 = direct.rows[0][1].parse().expect("valid f64 rrf_score");
+    assert!(
+        top_rrf > (1.0 / 61.0) + 0.01,
+        "expected combined RRF score > 0.026, got {}",
+        top_rrf
+    );
+
+    // SELECT HYBRID_SEARCH(...) form must produce identical results
+    let select_form =
+        eng.execute("SELECT HYBRID_SEARCH(kb, 'rust database', '[1.0, 0.0, 0.0]', 3)");
+    assert!(select_form.ok, "SELECT HYBRID_SEARCH failed: {}", select_form.message);
+    assert_eq!(select_form.columns, direct.columns);
+    assert_eq!(select_form.rows, direct.rows);
+
+    // Error cases
+    assert!(!eng.execute("HYBRID_SEARCH(missing_tbl, 'rust', '[1.0, 0.0]', 3)").ok);
+    assert!(!eng.execute("HYBRID_SEARCH(kb, 'rust', 'not_a_vec', 3)").ok);
+    assert!(!eng.execute("HYBRID_SEARCH(kb, 'rust')").ok);
+}
+

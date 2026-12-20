@@ -1,3 +1,4 @@
+pub mod hybrid;
 pub mod pager;
 
 use std::cmp::Reverse;
@@ -3415,9 +3416,38 @@ impl LunaEngine {
             return Ok(vec![format!("BM25 FTS Search on {}", table_name)]);
         }
 
+        if let Some(inner) = hybrid::extract_hybrid_search_inner(trimmed) {
+            let items = split_sql_items_top_level(inner);
+            let table_name = items
+                .first()
+                .map(|s| unquote_sql_val(s))
+                .unwrap_or_default();
+            let vidx = self
+                .vector_indexes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let has_hnsw = vidx.values().any(|idx| idx.table_name == table_name);
+            let fidx = self.fts_indexes.read().unwrap_or_else(|e| e.into_inner());
+            let has_fts = fidx.values().any(|idx| idx.table_name == table_name);
+            let vec_plan = if has_hnsw {
+                "HNSW Vector Index"
+            } else {
+                "Brute-Force Vector Scan"
+            };
+            let fts_plan = if has_fts {
+                "BM25 FTS Index"
+            } else {
+                "BM25 FTS Scan"
+            };
+            return Ok(vec![format!(
+                "Hybrid Search (RRF k=60: {} + {}) on {}",
+                fts_plan, vec_plan, table_name
+            )]);
+        }
+
         if !upper.starts_with("SELECT ") {
             return Err(format!(
-                "EXPLAIN only supports SELECT/VECTOR_SEARCH/FULLTEXT_SEARCH: {}",
+                "EXPLAIN only supports SELECT/VECTOR_SEARCH/FULLTEXT_SEARCH/HYBRID_SEARCH: {}",
                 trimmed
             ));
         }
@@ -5301,6 +5331,174 @@ impl LunaEngine {
                 columns: cols,
                 rows,
                 message: format!("{} full-text match(es) returned.", cnt),
+            };
+        }
+
+        if let Some(inner) = hybrid::extract_hybrid_search_inner(trimmed) {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let args = match hybrid::parse_hybrid_search_args(inner) {
+                Ok(a) => a,
+                Err(msg) => {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLAP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: msg,
+                    };
+                }
+            };
+
+            let tables = self.tables.read().unwrap_or_else(|e| e.into_inner());
+            let Some(table) = tables.get(&args.table_name) else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLAP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{}' not found", args.table_name),
+                };
+            };
+
+            let timeout_ms = read_query_timeout_ms();
+            let fetch_k = if args.top_k == 0 {
+                0
+            } else {
+                args.top_k
+                    .saturating_mul(4)
+                    .max(50)
+                    .min(table.rows.len().max(1))
+            };
+
+            let bm25_scored: Vec<(f64, u64)> = if fetch_k == 0 || args.text_query.trim().is_empty()
+            {
+                Vec::new()
+            } else {
+                let fts_indexes = self.fts_indexes.read().unwrap_or_else(|e| e.into_inner());
+                let fts_opt = fts_indexes
+                    .values()
+                    .find(|idx| idx.table_name == args.table_name);
+                if let Some(fts) = fts_opt {
+                    let res = fts.search(&args.text_query, fetch_k);
+                    if is_timed_out(start, timeout_ms) {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLAP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: "Query timeout exceeded".into(),
+                        };
+                    }
+                    res
+                } else {
+                    let mut temp_fts = FtsIndex {
+                        name: String::new(),
+                        table_name: table.name.clone(),
+                        col_name: String::new(),
+                        col_idx: 0,
+                        postings: HashMap::new(),
+                        doc_lengths: HashMap::new(),
+                        total_len: 0,
+                    };
+                    for (i, (&id, row)) in table.rows.iter().enumerate() {
+                        if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLAP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: "Query timeout exceeded".into(),
+                            };
+                        }
+                        temp_fts.insert_doc(id, &row.join(" "));
+                    }
+                    temp_fts.search(&args.text_query, fetch_k)
+                }
+            };
+
+            let vec_scored: Vec<(f64, u64)> = if fetch_k == 0 {
+                Vec::new()
+            } else {
+                let vec_indexes = self
+                    .vector_indexes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let hnsw_opt = vec_indexes
+                    .values()
+                    .find(|idx| idx.table_name == args.table_name);
+                if let Some(hnsw) = hnsw_opt {
+                    let res = hnsw.search(&args.query_vec, fetch_k);
+                    if is_timed_out(start, timeout_ms) {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLAP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: "Query timeout exceeded".into(),
+                        };
+                    }
+                    res
+                } else {
+                    let mut brute: Vec<(f64, u64)> = Vec::new();
+                    for (i, (&id, vals)) in table.rows.iter().enumerate() {
+                        if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLAP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: "Query timeout exceeded".into(),
+                            };
+                        }
+                        let mut best_sim = -1.0f64;
+                        for cell in vals {
+                            if let Some(v) = parse_vec(cell) {
+                                let sim = cosine_sim(&args.query_vec, &v);
+                                if sim > best_sim {
+                                    best_sim = sim;
+                                }
+                            }
+                        }
+                        if best_sim >= -0.99 {
+                            brute.push((best_sim, id));
+                        }
+                    }
+                    brute.sort_by(|a, b| {
+                        b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    brute.truncate(fetch_k);
+                    brute
+                }
+            };
+
+            let fused = hybrid::rrf_fuse(&bm25_scored, &vec_scored, args.top_k, hybrid::RRF_K);
+
+            let mut cols = vec!["id".to_string(), "rrf_score".to_string()];
+            cols.extend(table.columns.clone());
+            let rows: Vec<Vec<String>> = fused
+                .into_iter()
+                .filter_map(|cand| {
+                    table.rows.get(&cand.id).map(|vals| {
+                        let mut r = vec![cand.id.to_string(), format!("{:.6}", cand.rrf_score)];
+                        r.extend(vals.clone());
+                        r
+                    })
+                })
+                .collect();
+            let cnt = rows.len();
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: cols,
+                rows,
+                message: format!("{} hybrid match(es) returned.", cnt),
             };
         }
 
