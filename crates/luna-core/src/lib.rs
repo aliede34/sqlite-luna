@@ -2101,6 +2101,8 @@ pub struct ColumnConstraint {
     pub not_null: bool,
     pub unique: bool,
     pub primary_key: bool,
+    pub default_value: Option<String>,
+    pub check_expr: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2507,6 +2509,150 @@ fn is_timed_out(start: Instant, timeout_ms: Option<u128>) -> bool {
     timeout_ms.is_some_and(|t| start.elapsed().as_millis() > t)
 }
 
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' if !in_dq => {
+                if in_sq && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = !in_sq;
+            }
+            b'"' if !in_sq => {
+                in_dq = !in_dq;
+            }
+            b'(' if !in_sq && !in_dq => {
+                depth += 1;
+            }
+            b')' if !in_sq && !in_dq => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_column_def(item: &str) -> Result<(String, ColumnConstraint), String> {
+    let item_trim = item.trim();
+    let Some(first_ws) = item_trim.find(char::is_whitespace) else {
+        return Ok((item_trim.to_string(), ColumnConstraint::default()));
+    };
+    let col_name = item_trim[..first_ws].to_string();
+    let mut rest = item_trim[first_ws..].trim().to_string();
+
+    let mut check_expr: Option<String> = None;
+    if let Some(chk_pos) = find_word_outside_quotes_and_parens(&rest, "CHECK") {
+        let after_chk = &rest[chk_pos + 5..];
+        let trimmed_after = after_chk.trim_start();
+        let ws_len = after_chk.len() - trimmed_after.len();
+        let lp = chk_pos + 5 + ws_len;
+        if rest.as_bytes().get(lp) != Some(&b'(') {
+            return Err("Syntax error: expected '(' after CHECK".into());
+        }
+        let Some(rp) = find_matching_paren(&rest, lp) else {
+            return Err("Syntax error: unmatched '(' in CHECK constraint".into());
+        };
+        let expr = rest[lp + 1..rp].trim().to_string();
+        if expr.is_empty() {
+            return Err("Syntax error: empty CHECK constraint expression".into());
+        }
+        check_expr = Some(expr);
+        rest = format!("{} {}", &rest[..chk_pos], &rest[rp + 1..]);
+    }
+
+    let mut default_value: Option<String> = None;
+    if let Some(def_pos) = find_word_outside_quotes_and_parens(&rest, "DEFAULT") {
+        let after_def = &rest[def_pos + 7..];
+        let trimmed_after = after_def.trim_start();
+        let ws_len = after_def.len() - trimmed_after.len();
+        let val_start = def_pos + 7 + ws_len;
+        if val_start >= rest.len() {
+            return Err("Syntax error: expected value after DEFAULT".into());
+        }
+        let bytes = rest.as_bytes();
+        let val_end = match bytes[val_start] {
+            b'\'' => {
+                let mut i = val_start + 1;
+                let mut found = None;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        found = Some(i + 1);
+                        break;
+                    }
+                    i += 1;
+                }
+                found.ok_or_else(|| "Syntax error: unterminated string in DEFAULT".to_string())?
+            }
+            b'"' => {
+                let mut i = val_start + 1;
+                let mut found = None;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        found = Some(i + 1);
+                        break;
+                    }
+                    i += 1;
+                }
+                found.ok_or_else(|| "Syntax error: unterminated string in DEFAULT".to_string())?
+            }
+            b'(' => {
+                let rp = find_matching_paren(&rest, val_start)
+                    .ok_or_else(|| "Syntax error: unmatched '(' in DEFAULT".to_string())?;
+                rp + 1
+            }
+            _ => {
+                let mut i = val_start;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                i
+            }
+        };
+        let raw_val = rest[val_start..val_end].trim();
+        let inner_val = raw_val
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(raw_val);
+        default_value = Some(unquote_sql_val(inner_val));
+        rest = format!("{} {}", &rest[..def_pos], &rest[val_end..]);
+    }
+
+    let rest_upper = rest.to_ascii_uppercase();
+    let primary_key = rest_upper.contains("PRIMARY KEY");
+    let not_null = primary_key || rest_upper.contains("NOT NULL");
+    let unique = primary_key || rest_upper.contains("UNIQUE");
+
+    Ok((
+        col_name,
+        ColumnConstraint {
+            not_null,
+            unique,
+            primary_key,
+            default_value,
+            check_expr,
+        },
+    ))
+}
+
 fn validate_row_constraints(
     tables: &HashMap<String, Arc<Table>>,
     table_name: &str,
@@ -2531,6 +2677,19 @@ fn validate_row_constraints(
             });
             if dup {
                 return Err(format!("UNIQUE constraint failed: {}.{}", table_name, col));
+            }
+        }
+        if let Some(ref check_sql) = cons.check_expr {
+            let resolver = SingleTableResolver { table };
+            let expr = parse_where_expr(check_sql, &resolver).map_err(|e| {
+                format!("CHECK constraint error on {}.{}: {}", table_name, col, e)
+            })?;
+            let row_id = ignore_row_id.unwrap_or(table.next_id);
+            if !matches_where_expr(Some(&expr), row_id, row_values) {
+                return Err(format!(
+                    "CHECK constraint failed: {}.{} ({})",
+                    table_name, col, check_sql
+                ));
             }
         }
     }
@@ -3233,6 +3392,12 @@ impl LunaEngine {
                         if cons.unique {
                             parts.push("UNIQUE".to_string());
                         }
+                    }
+                    if let Some(ref def) = cons.default_value {
+                        parts.push(format!("DEFAULT '{}'", def.replace('\'', "''")));
+                    }
+                    if let Some(ref chk) = cons.check_expr {
+                        parts.push(format!("CHECK ({})", chk));
                     }
                     parts.join(" ")
                 })
@@ -6316,7 +6481,8 @@ impl LunaEngine {
                     message: format!("Invalid table identifier: '{}'", table_name),
                 };
             }
-            let cols_raw = rest[paren_idx + 1..].trim().trim_end_matches(')');
+            let rest_after_open = rest[paren_idx + 1..].trim();
+            let cols_raw = rest_after_open.strip_suffix(')').unwrap_or(rest_after_open);
             let items = split_sql_items_top_level(cols_raw);
             let mut columns: Vec<String> = Vec::new();
             let mut constraints: Vec<ColumnConstraint> = Vec::new();
@@ -6382,21 +6548,58 @@ impl LunaEngine {
                         ref_col,
                     });
                 } else {
-                    let toks: Vec<&str> = item_trim.split_whitespace().collect();
-                    if toks.is_empty() {
+                    if item_trim.is_empty() {
                         continue;
                     }
-                    let col_name = toks[0].to_string();
-                    let rest_upper = toks[1..].join(" ").to_ascii_uppercase();
-                    let primary_key = rest_upper.contains("PRIMARY KEY");
-                    let not_null = primary_key || rest_upper.contains("NOT NULL");
-                    let unique = primary_key || rest_upper.contains("UNIQUE");
+                    let (col_name, col_cons) = match parse_column_def(item_trim) {
+                        Ok(parsed) => parsed,
+                        Err(msg) => {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLTP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: msg,
+                            };
+                        }
+                    };
                     columns.push(col_name);
-                    constraints.push(ColumnConstraint {
-                        not_null,
-                        unique,
-                        primary_key,
-                    });
+                    constraints.push(col_cons);
+                }
+            }
+
+            let new_table = Table {
+                name: table_name.clone(),
+                columns,
+                constraints,
+                foreign_keys,
+                rows: ChunkedRows::new(),
+                next_id: 1,
+            };
+            {
+                let resolver = SingleTableResolver { table: &new_table };
+                for (idx, cons) in new_table.constraints.iter().enumerate() {
+                    if let Some(ref chk) = cons.check_expr {
+                        if let Err(msg) = parse_where_expr(chk, &resolver) {
+                            let col = new_table
+                                .columns
+                                .get(idx)
+                                .map(|s| s.as_str())
+                                .unwrap_or("");
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLTP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: format!(
+                                    "Invalid CHECK constraint on {}.{}: {}",
+                                    table_name, col, msg
+                                ),
+                            };
+                        }
+                    }
                 }
             }
 
@@ -6411,17 +6614,7 @@ impl LunaEngine {
                     message: format!("Table '{}' already exists", table_name),
                 };
             }
-            tables.insert(
-                table_name.clone(),
-                Arc::new(Table {
-                    name: table_name.clone(),
-                    columns,
-                    constraints,
-                    foreign_keys,
-                    rows: ChunkedRows::new(),
-                    next_id: 1,
-                }),
-            );
+            tables.insert(table_name.clone(), Arc::new(new_table));
             drop(tables);
             if let Err(e) = self.commit_write(trimmed, write_wal) {
                 return QueryResult {
@@ -6625,6 +6818,17 @@ impl LunaEngine {
                 };
                 while rv.len() < table.columns.len() {
                     rv.push(String::new());
+                }
+                for (idx, val) in rv.iter_mut().enumerate() {
+                    if val.is_empty() || val.eq_ignore_ascii_case("DEFAULT") {
+                        if let Some(def) = table
+                            .constraints
+                            .get(idx)
+                            .and_then(|c| c.default_value.as_ref())
+                        {
+                            *val = def.clone();
+                        }
+                    }
                 }
                 rv
             };
