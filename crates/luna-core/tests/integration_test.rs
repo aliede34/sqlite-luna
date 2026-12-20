@@ -1735,5 +1735,3 @@ fn test_row_level_ttl_expiration_prune_and_wal_reopen() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-
