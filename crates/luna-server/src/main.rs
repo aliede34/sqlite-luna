@@ -394,6 +394,7 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="export" onclick="switchTab('export')"><i class="bi bi-download me-1"></i>Dışa Aktar</button></li>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="cluster" onclick="switchTab('cluster')"><i class="bi bi-hdd-stack me-1"></i>Küme &amp; Pager</button></li>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="perf" onclick="switchTab('perf')"><i class="bi bi-speedometer2 me-1"></i>Performans</button></li>
+          <li class="nav-item"><button class="nav-link text-nowrap" data-tab="schema" onclick="switchTab('schema')"><i class="bi bi-bounding-box me-1"></i>Şema &amp; ER</button></li>
         </ul>
       </div>
 
@@ -476,6 +477,7 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
               <div class="d-flex flex-wrap gap-2">
                 <button class="btn btn-sm btn-primary" onclick="runSqlEditor()"><i class="bi bi-play-fill me-1"></i>Çalıştır</button>
                 <button class="btn btn-sm btn-outline-warning" onclick="explainSqlEditor()"><i class="bi bi-diagram-3 me-1"></i>EXPLAIN</button>
+                <button class="btn btn-sm btn-outline-info" onclick="saveCurrentQuery()"><i class="bi bi-bookmark-plus me-1"></i>Kaydet (.db)</button>
                 <button class="btn btn-sm btn-outline-secondary" onclick="document.getElementById('sql-input').value=''">Temizle</button>
                 <button class="btn btn-sm btn-outline-success ms-auto" onclick="exportLast('csv')"><i class="bi bi-filetype-csv me-1"></i>CSV İndir</button>
               </div>
@@ -488,12 +490,25 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
             </div>
             <div class="card-body p-0 table-responsive" id="sql-result"><div class="p-3 text-body-secondary">Henüz sorgu çalıştırılmadı.</div></div>
           </div>
-          <div class="card shadow-sm">
-            <div class="card-header d-flex justify-content-between align-items-center">
-              <span class="fw-semibold"><i class="bi bi-clock-history me-1"></i>Sorgu Geçmişi</span>
-              <button class="btn btn-sm btn-outline-secondary py-0" onclick="clearHistory()">Temizle</button>
+          <div class="row g-3">
+            <div class="col-lg-6">
+              <div class="card shadow-sm h-100">
+                <div class="card-header d-flex justify-content-between align-items-center">
+                  <span class="fw-semibold"><i class="bi bi-bookmarks-fill text-info me-1"></i>Kayıtlı Sorgular (.db)</span>
+                  <button class="btn btn-sm btn-outline-secondary py-0" onclick="loadSavedQueries()"><i class="bi bi-arrow-clockwise"></i></button>
+                </div>
+                <div class="list-group list-group-flush" id="saved-queries-list" style="max-height:200px;overflow:auto;"><div class="p-3 text-body-secondary small">Henüz kayıtlı sorgu yok.</div></div>
+              </div>
             </div>
-            <div class="list-group list-group-flush" id="sql-history" style="max-height:200px;overflow:auto;"></div>
+            <div class="col-lg-6">
+              <div class="card shadow-sm h-100">
+                <div class="card-header d-flex justify-content-between align-items-center">
+                  <span class="fw-semibold"><i class="bi bi-clock-history me-1"></i>Sorgu Geçmişi</span>
+                  <button class="btn btn-sm btn-outline-secondary py-0" onclick="clearHistory()">Temizle</button>
+                </div>
+                <div class="list-group list-group-flush" id="sql-history" style="max-height:200px;overflow:auto;"></div>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -581,7 +596,7 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
             </div>
           </div>
 
-          <div class="row g-3">
+          <div class="row g-3 mb-3">
             <div class="col-lg-5">
               <div class="card shadow-sm h-100">
                 <div class="card-header fw-semibold"><i class="bi bi-hdd me-1"></i>Dosya &amp; Bellek Görünürlüğü</div>
@@ -592,6 +607,39 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
               <div class="card shadow-sm h-100">
                 <div class="card-header fw-semibold"><i class="bi bi-tortoise me-1"></i>En Yavaş Sorgular (Slow Query Log)</div>
                 <div class="card-body p-0 table-responsive" id="perf-slow-body"><div class="p-3 text-body-secondary small">Kayıt yok.</div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card shadow-sm">
+            <div class="card-header d-flex justify-content-between align-items-center">
+              <span class="fw-semibold"><i class="bi bi-lightning-fill text-info me-1"></i>MVCC LRU Sorgu Önbelleği</span>
+              <button class="btn btn-sm btn-outline-danger py-0" onclick="clearQueryCache()"><i class="bi bi-trash me-1"></i>Önbelleği Temizle</button>
+            </div>
+            <div class="card-body p-0 table-responsive" id="perf-cache-body"><div class="p-3 text-body-secondary small">Yükleniyor...</div></div>
+          </div>
+        </section>
+
+        <!-- SCHEMA & ER DIAGRAM -->
+        <section id="pane-schema" class="d-none">
+          <div class="card shadow-sm mb-3">
+            <div class="card-header d-flex justify-content-between align-items-center">
+              <span class="fw-semibold"><i class="bi bi-bounding-box text-warning me-1"></i>Canlı ER Diyagramı (FOREIGN KEY İlişkileri)</span>
+              <button class="btn btn-sm btn-outline-primary py-0" onclick="loadSchemaTab()"><i class="bi bi-arrow-clockwise me-1"></i>Yenile</button>
+            </div>
+            <div class="card-body overflow-auto" id="er-diagram-wrap"><div class="text-body-secondary small">Yükleniyor...</div></div>
+          </div>
+          <div class="row g-3">
+            <div class="col-lg-6">
+              <div class="card shadow-sm h-100">
+                <div class="card-header fw-semibold"><i class="bi bi-lightning-charge text-info me-1"></i>İndeksler (BTREE / HNSW / BM25)</div>
+                <div class="card-body p-0 table-responsive" id="schema-indexes-body"><div class="p-3 text-body-secondary small">İndeks yok.</div></div>
+              </div>
+            </div>
+            <div class="col-lg-6">
+              <div class="card shadow-sm h-100">
+                <div class="card-header fw-semibold"><i class="bi bi-eye text-success me-1"></i>Görünümler (VIEW)</div>
+                <div class="card-body p-0 table-responsive" id="schema-views-body"><div class="p-3 text-body-secondary small">Görünüm yok.</div></div>
               </div>
             </div>
           </div>
@@ -825,6 +873,10 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       ['VERSIONS', () => `SHOW VERSIONS;`],
       ['CHECKPOINT', () => `CHECKPOINT;`],
       ['VERIFY PAGER', () => `VERIFY PAGER;`],
+      ['CASE WHEN', () => `SELECT id, CASE WHEN id <= 5 THEN 'early' ELSE 'late' END AS grp FROM ${selectedTable || 't'} LIMIT 20;`],
+      ['SCALAR', () => `SELECT UPPER(name) AS uname, LENGTH(name) AS len FROM ${selectedTable || 't'} LIMIT 20;`],
+      ['PREPARE', () => `PREPARE find_id AS SELECT * FROM ${selectedTable || 't'} WHERE id = ?;\nEXECUTE find_id(1);`],
+      ['CACHE STATS', () => `SHOW CACHE STATS;`],
     ];
 
     function renderSnippets() {
@@ -1047,9 +1099,10 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       else if (tab === 'structure') loadStructure();
       else if (tab === 'insert') buildInsertForm();
       else if (tab === 'search') buildSearchForm();
-      else if (tab === 'sql') { renderSnippets(); renderHistory(); }
+      else if (tab === 'sql') { renderSnippets(); renderHistory(); loadSavedQueries(); }
       else if (tab === 'cluster') loadClusterAndPager();
       else if (tab === 'perf') loadPerfTab();
+      else if (tab === 'schema') loadSchemaTab();
     }
 
     function goHome() {
@@ -1446,6 +1499,16 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
           <div class="d-flex justify-content-between border-bottom py-2"><span class="text-body-secondary">Toplam Satır</span><strong class="mono">${(p.total_rows || 0).toLocaleString()}</strong></div>
           <div class="d-flex justify-content-between py-2"><span class="text-body-secondary">Tahmini Bellek</span><strong class="mono text-info">${fmtBytes(p.est_mem_bytes)}</strong></div>`;
       } catch (_) {}
+      try {
+        const cr = await fetch('/api/query', { method: 'POST', body: 'SHOW CACHE STATS;' });
+        const cd = await cr.json();
+        document.getElementById('perf-cache-body').innerHTML = renderResultTable(cd, false);
+      } catch (_) {}
+    }
+    async function clearQueryCache() {
+      const d = await apiQuery('CLEAR CACHE;');
+      showToast(d.ok, d.message);
+      loadPerfTab();
     }
     function clearPerfSamples() {
       perfSamples = [];
@@ -1463,12 +1526,155 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       }
       const cRes = await apiQuery(`SELECT COUNT(*) FROM ${target};`);
       const reads = 50;
+      let engineUs = Number(cRes.elapsed_us || 0);
       for (let i = 0; i < reads; i++) {
-        await apiQuery(`SELECT * FROM ${target} LIMIT 10;`);
+        const r = await apiQuery(`SELECT * FROM ${target} LIMIT 10;`);
+        engineUs += Number(r.elapsed_us || 0);
       }
-      const dt = (performance.now() - t0).toFixed(1);
-      box.innerHTML = `<div class="alert alert-success py-2 px-3 mb-0 mono">Benchmark bitti (${target}): 1 COUNT(*) + ${reads} okuma = <strong>${dt} ms</strong> (${cRes.elapsed_us} µs COUNT)</div>`;
+      const totalMs = (performance.now() - t0);
+      const engineMs = engineUs / 1000.0;
+      const netMs = Math.max(0, totalMs - engineMs);
+      box.innerHTML = `<div class="alert alert-success py-2 px-3 mb-0 mono">Benchmark bitti (${esc(target)}): 1 COUNT(*) + ${reads} okuma | <strong>Motor: ${engineMs.toFixed(2)} ms (${engineUs} µs)</strong> • Ağ RTT: ${netMs.toFixed(1)} ms • Toplam: ${totalMs.toFixed(1)} ms (COUNT: ${cRes.elapsed_us} µs)</div>`;
       loadPerfTab();
+    }
+
+    let savedQueriesCache = [];
+    async function loadSavedQueries() {
+      const el = document.getElementById('saved-queries-list');
+      if (!el) return;
+      try {
+        const r = await fetch('/api/saved-queries');
+        const d = await r.json();
+        savedQueriesCache = (d && d.queries) ? d.queries : [];
+        if (!savedQueriesCache.length) {
+          el.innerHTML = '<div class="p-3 text-body-secondary small">Henüz kayıtlı sorgu yok.</div>';
+          return;
+        }
+        el.innerHTML = savedQueriesCache.map((q, i) => `
+          <div class="list-group-item history-item py-2 d-flex justify-content-between align-items-center gap-2">
+            <div class="text-truncate flex-fill" data-action="load-saved-query" data-idx="${i}">
+              <strong class="small text-info">${esc(q.name)}</strong>
+              <div class="mono small text-body-secondary text-truncate">${esc(q.sql)}</div>
+            </div>
+            <button class="btn btn-sm btn-outline-danger py-0 px-1" data-action="delete-saved-query" data-idx="${i}" title="Sil"><i class="bi bi-trash"></i></button>
+          </div>`).join('');
+      } catch (_) {}
+    }
+    async function saveCurrentQuery() {
+      const sql = document.getElementById('sql-input').value.trim();
+      if (!sql) { showToast(false, 'Kaydetmek için önce SQL yazın.'); return; }
+      const name = prompt('Kayıtlı sorgu adı:');
+      if (!name || !name.trim()) return;
+      const r = await fetch('/api/saved-queries', { method: 'POST', body: `${name.trim()}\n${sql}` });
+      const d = await r.json();
+      showToast(d.ok, d.message || 'Kaydedildi.');
+      await loadSavedQueries();
+    }
+    async function deleteSavedQuery(idx) {
+      const q = savedQueriesCache[idx];
+      if (!q) return;
+      const r = await fetch('/api/saved-queries/delete', { method: 'POST', body: q.name });
+      const d = await r.json();
+      showToast(d.ok, d.message || 'Silindi.');
+      await loadSavedQueries();
+    }
+
+    async function loadSchemaTab() {
+      try {
+        const r = await fetch('/api/schema');
+        const s = await r.json();
+        renderErDiagram(s.tables || []);
+        const idxBody = document.getElementById('schema-indexes-body');
+        const idxs = s.indexes || [];
+        if (!idxs.length) {
+          idxBody.innerHTML = '<div class="p-3 text-body-secondary small">Henüz indeks yok.</div>';
+        } else {
+          idxBody.innerHTML = '<table class="table table-sm table-striped mb-0 mono small"><thead><tr><th>İndeks</th><th>Tür</th><th>Tablo</th><th>Kolon</th></tr></thead><tbody>'
+            + idxs.map(ix => `<tr><td>${esc(ix.name)}</td><td><span class="badge text-bg-info">${esc(ix.kind)}</span></td><td>${esc(ix.table)}</td><td>${esc(ix.column)}</td></tr>`).join('')
+            + '</tbody></table>';
+        }
+        const viewBody = document.getElementById('schema-views-body');
+        const views = s.views || [];
+        if (!views.length) {
+          viewBody.innerHTML = '<div class="p-3 text-body-secondary small">Henüz görünüm (VIEW) yok.</div>';
+        } else {
+          viewBody.innerHTML = '<table class="table table-sm table-striped mb-0 mono small"><thead><tr><th>Görünüm</th><th>SQL</th></tr></thead><tbody>'
+            + views.map(v => `<tr><td class="fw-semibold">${esc(v.name)}</td><td class="text-truncate" style="max-width:300px;">${esc(v.sql)}</td></tr>`).join('')
+            + '</tbody></table>';
+        }
+      } catch (_) {}
+    }
+
+    function renderErDiagram(tbls) {
+      const wrap = document.getElementById('er-diagram-wrap');
+      const visible = tbls.filter(t => !t.name.startsWith('_luna_'));
+      if (!visible.length) {
+        wrap.innerHTML = '<div class="text-body-secondary small">Diyagram için en az bir tablo oluşturun.</div>';
+        return;
+      }
+      const colsPerRow = 3;
+      const boxW = 220, gapX = 70, gapY = 48;
+      const pos = {};
+      let maxW = 0, maxH = 0;
+      const rowHeights = [];
+      visible.forEach((t, i) => {
+        const r = Math.floor(i / colsPerRow);
+        const h = 38 + ((t.columns.length + 1) * 20) + 12;
+        rowHeights[r] = Math.max(rowHeights[r] || 0, h);
+      });
+      const rowY = [];
+      let curY = 20;
+      for (let r = 0; r < rowHeights.length; r++) {
+        rowY[r] = curY;
+        curY += rowHeights[r] + gapY;
+      }
+      maxH = Math.max(curY, 180);
+      visible.forEach((t, i) => {
+        const r = Math.floor(i / colsPerRow);
+        const c = i % colsPerRow;
+        const x = 20 + c * (boxW + gapX);
+        const y = rowY[r];
+        const h = 38 + ((t.columns.length + 1) * 20) + 12;
+        pos[t.name] = { x, y, w: boxW, h };
+        maxW = Math.max(maxW, x + boxW + 30);
+      });
+
+      let edgesSvg = '';
+      for (const t of visible) {
+        const from = pos[t.name];
+        for (const fk of (t.foreign_keys || [])) {
+          const to = pos[fk.ref_table];
+          if (!from || !to) continue;
+          const x1 = from.x + from.w;
+          const y1 = from.y + 30;
+          const x2 = to.x;
+          const y2 = to.y + 30;
+          const mx = (x1 + x2) / 2;
+          edgesSvg += `<path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="rgb(245,158,11)" stroke-width="2" stroke-dasharray="5,3" />`;
+          edgesSvg += `<circle cx="${x2}" cy="${y2}" r="4" fill="rgb(245,158,11)" />`;
+          edgesSvg += `<text x="${mx}" y="${(y1 + y2) / 2 - 5}" fill="rgb(251,191,36)" font-size="10" text-anchor="middle">${esc(fk.col)} → ${esc(fk.ref_col)}</text>`;
+        }
+      }
+
+      let nodesSvg = '';
+      for (const t of visible) {
+        const p = pos[t.name];
+        const fkCols = new Set((t.foreign_keys || []).map(f => f.col));
+        nodesSvg += `<g>`;
+        nodesSvg += `<rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="7" fill="rgb(30,41,59)" stroke="rgb(59,130,246)" stroke-width="1.5" />`;
+        nodesSvg += `<rect x="${p.x}" y="${p.y}" width="${p.w}" height="30" rx="7" fill="rgb(37,99,235)" />`;
+        nodesSvg += `<text x="${p.x + 10}" y="${p.y + 20}" fill="rgb(255,255,255)" font-size="12" font-weight="bold">${esc(t.name)} (${t.rows})</text>`;
+        nodesSvg += `<text x="${p.x + 10}" y="${p.y + 48}" fill="rgb(251,191,36)" font-size="11" font-family="monospace">PK id</text>`;
+        (t.columns || []).forEach((col, ci) => {
+          const cy = p.y + 68 + ci * 20;
+          const tag = fkCols.has(col) ? 'FK ' : '   ';
+          const colFill = fkCols.has(col) ? 'rgb(56,189,248)' : 'rgb(226,232,240)';
+          nodesSvg += `<text x="${p.x + 10}" y="${cy}" fill="${colFill}" font-size="11" font-family="monospace">${tag}${esc(col)}</text>`;
+        });
+        nodesSvg += `</g>`;
+      }
+
+      wrap.innerHTML = `<svg width="${maxW}" height="${maxH}" viewBox="0 0 ${maxW} ${maxH}" style="min-width:100%;">${edgesSvg}${nodesSvg}</svg>`;
     }
 
     function exportLast(fmt) {
@@ -1638,6 +1844,12 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
       else if (act === 'insert-table') { selectedTable = target.dataset.table; renderTableTree(); updateBreadcrumb(); switchTab('insert'); }
       else if (act === 'rename-col') renameColumn(target.dataset.col);
       else if (act === 'drop-col') dropColumn(target.dataset.col);
+      else if (act === 'load-saved-query') {
+        const q = savedQueriesCache[Number(target.dataset.idx)];
+        if (q) document.getElementById('sql-input').value = q.sql;
+      } else if (act === 'delete-saved-query') {
+        deleteSavedQuery(Number(target.dataset.idx));
+      }
     });
 
     initTheme();
@@ -2291,6 +2503,96 @@ fn handle_http(
                     "{\"ok\":false,\"message\":\"Beklenen format: ad\\nsql\"}".to_string(),
                 )
             }
+        } else if method == "POST" && path == "/api/saved-queries/delete" {
+            let _ = engine.execute("CREATE TABLE _luna_saved_queries (qname, qsql);");
+            let qname = body_part.trim().replace('\'', "''");
+            if qname.is_empty() {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"message\":\"Sorgu adı boş olamaz.\"}".to_string(),
+                )
+            } else {
+                let del = engine.execute(&format!(
+                    "DELETE FROM _luna_saved_queries WHERE qname = '{}';",
+                    qname
+                ));
+                (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        "{{\"ok\":{},\"message\":\"Kayıtlı sorgu '{}' silindi.\"}}",
+                        del.ok,
+                        json_escape(body_part.trim())
+                    ),
+                )
+            }
+        } else if method == "GET" && path == "/api/schema" {
+            let info = engine.schema_details();
+            let tables_json: Vec<String> = info
+                .tables
+                .iter()
+                .map(|t| {
+                    let cols: Vec<String> = t
+                        .columns
+                        .iter()
+                        .map(|c| format!("\"{}\"", json_escape(c)))
+                        .collect();
+                    let fks: Vec<String> = t
+                        .foreign_keys
+                        .iter()
+                        .map(|fk| {
+                            format!(
+                                "{{\"col\":\"{}\",\"ref_table\":\"{}\",\"ref_col\":\"{}\"}}",
+                                json_escape(&fk.col_name),
+                                json_escape(&fk.ref_table),
+                                json_escape(&fk.ref_col)
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "{{\"name\":\"{}\",\"columns\":[{}],\"rows\":{},\"foreign_keys\":[{}]}}",
+                        json_escape(&t.name),
+                        cols.join(","),
+                        t.row_count,
+                        fks.join(",")
+                    )
+                })
+                .collect();
+            let views_json: Vec<String> = info
+                .views
+                .iter()
+                .map(|(n, s)| {
+                    format!(
+                        "{{\"name\":\"{}\",\"sql\":\"{}\"}}",
+                        json_escape(n),
+                        json_escape(s)
+                    )
+                })
+                .collect();
+            let idxs_json: Vec<String> = info
+                .indexes
+                .iter()
+                .map(|ix| {
+                    format!(
+                        "{{\"name\":\"{}\",\"kind\":\"{}\",\"table\":\"{}\",\"column\":\"{}\"}}",
+                        json_escape(&ix.name),
+                        ix.kind,
+                        json_escape(&ix.table_name),
+                        json_escape(&ix.col_name)
+                    )
+                })
+                .collect();
+            (
+                "200 OK",
+                "application/json",
+                format!(
+                    "{{\"ok\":true,\"tables\":[{}],\"views\":[{}],\"indexes\":[{}]}}",
+                    tables_json.join(","),
+                    views_json.join(","),
+                    idxs_json.join(",")
+                ),
+            )
         } else if method == "GET" && path == "/api/tables" {
             let tbls = engine.list_tables();
             let items: Vec<String> = tbls
@@ -2703,5 +3005,18 @@ mod tests {
         let mut c3 = std::io::Cursor::new(long_unterminated);
         let err2 = read_bounded_line(&mut c3, 64).unwrap_err();
         assert!(err2.contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn test_web_studio_pro_html_integrity() {
+        assert!(WEB_HTML.contains("pane-schema"));
+        assert!(WEB_HTML.contains("renderErDiagram"));
+        assert!(WEB_HTML.contains("loadSavedQueries"));
+        assert!(WEB_HTML.contains("saveCurrentQuery"));
+        assert!(WEB_HTML.contains("deleteSavedQuery"));
+        assert!(WEB_HTML.contains("perf-cache-body"));
+        assert!(WEB_HTML.contains("clearQueryCache"));
+        assert!(WEB_HTML.contains("/api/schema"));
+        assert!(WEB_HTML.contains("/api/saved-queries/delete"));
     }
 }

@@ -784,6 +784,298 @@ fn matches_where_expr(expr: Option<&WhereExpr>, id: u64, row: &[String]) -> bool
     }
 }
 
+#[derive(Debug, Clone)]
+enum ScalarExpr {
+    Id,
+    Col(usize),
+    Literal(String),
+    Upper(Box<ScalarExpr>),
+    Lower(Box<ScalarExpr>),
+    Length(Box<ScalarExpr>),
+    Abs(Box<ScalarExpr>),
+    Round(Box<ScalarExpr>, Option<i32>),
+    Substr(Box<ScalarExpr>, usize, Option<usize>),
+    Coalesce(Vec<ScalarExpr>),
+    Concat(Vec<ScalarExpr>),
+    Case {
+        branches: Vec<(WhereExpr, ScalarExpr)>,
+        else_expr: Option<Box<ScalarExpr>>,
+    },
+}
+
+fn split_select_alias(raw: &str) -> (&str, Option<String>) {
+    let s = raw.trim();
+    let upper = s.to_ascii_uppercase();
+    if upper.starts_with("CASE ") {
+        // Find the last top-level END outside quotes/parens; anything after it starting with AS is the alias.
+        let mut last_end = None;
+        let mut search_from = 0usize;
+        while let Some(pos) = find_word_outside_quotes_and_parens(&s[search_from..], "END") {
+            let abs_pos = search_from + pos;
+            last_end = Some(abs_pos + 3);
+            search_from = abs_pos + 3;
+        }
+        if let Some(end_after) = last_end {
+            let tail = s[end_after..].trim();
+            if let Some(rest) = tail.get(0..3) {
+                if rest.eq_ignore_ascii_case("AS ") {
+                    let alias = unquote_sql_val(tail[3..].trim());
+                    if !alias.is_empty() {
+                        return (s[..end_after].trim(), Some(alias));
+                    }
+                }
+            }
+        }
+        return (s, None);
+    }
+    if let Some(as_idx) = find_word_outside_quotes_and_parens(s, "AS") {
+        let expr_part = s[..as_idx].trim();
+        let alias = unquote_sql_val(s[as_idx + 2..].trim());
+        if !expr_part.is_empty() && !alias.is_empty() {
+            return (expr_part, Some(alias));
+        }
+    }
+    (s, None)
+}
+
+fn parse_scalar_expr(
+    raw: &str,
+    table: &Table,
+    resolver: &SingleTableResolver<'_>,
+) -> Result<(ScalarExpr, String), String> {
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return Err("Empty SELECT expression".into());
+    }
+    if (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+        || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+    {
+        let lit = unquote_sql_val(s);
+        return Ok((ScalarExpr::Literal(lit.clone()), lit));
+    }
+    if s.eq_ignore_ascii_case("NULL") {
+        return Ok((ScalarExpr::Literal(String::new()), "null".into()));
+    }
+    if s.parse::<f64>().is_ok() {
+        return Ok((ScalarExpr::Literal(s.to_string()), s.to_string()));
+    }
+
+    let upper = s.to_ascii_uppercase();
+    if upper.starts_with("CASE ") && upper.ends_with(" END") {
+        let mut body = s[5..s.len() - 4].trim();
+        let mut branches = Vec::new();
+        let mut else_expr = None;
+        while !body.is_empty() {
+            let bu = body.to_ascii_uppercase();
+            if bu.starts_with("WHEN ") {
+                let after_when = body[5..].trim();
+                let Some(then_idx) = find_word_outside_quotes_and_parens(after_when, "THEN") else {
+                    return Err(format!("Syntax error in CASE: missing THEN in '{}'", s));
+                };
+                let cond_str = after_when[..then_idx].trim();
+                let after_then = after_when[then_idx + 4..].trim();
+                let next_when = find_word_outside_quotes_and_parens(after_then, "WHEN");
+                let next_else = find_word_outside_quotes_and_parens(after_then, "ELSE");
+                let split_at = match (next_when, next_else) {
+                    (Some(w), Some(e)) => Some(w.min(e)),
+                    (Some(w), None) => Some(w),
+                    (None, Some(e)) => Some(e),
+                    (None, None) => None,
+                };
+                let (val_str, rest) = match split_at {
+                    Some(idx) => (after_then[..idx].trim(), after_then[idx..].trim()),
+                    None => (after_then, ""),
+                };
+                let cond_expr = parse_where_expr(cond_str, resolver)?;
+                let (val_expr, _) = parse_scalar_expr(val_str, table, resolver)?;
+                branches.push((cond_expr, val_expr));
+                body = rest;
+            } else if bu.starts_with("ELSE ") {
+                let (el_expr, _) = parse_scalar_expr(body[5..].trim(), table, resolver)?;
+                else_expr = Some(Box::new(el_expr));
+                break;
+            } else {
+                return Err(format!("Syntax error in CASE expression: '{}'", body));
+            }
+        }
+        if branches.is_empty() {
+            return Err(format!("CASE expression requires at least one WHEN: '{}'", s));
+        }
+        return Ok((
+            ScalarExpr::Case {
+                branches,
+                else_expr,
+            },
+            "case".into(),
+        ));
+    }
+
+    if let Some(lp) = s.find('(') {
+        if s.ends_with(')') {
+            let fname = s[..lp].trim().to_ascii_uppercase();
+            let inner = s[lp + 1..s.len() - 1].trim();
+            let args = split_sql_items_top_level(inner);
+            match fname.as_str() {
+                "UPPER" if args.len() == 1 => {
+                    let (e, _) = parse_scalar_expr(&args[0], table, resolver)?;
+                    return Ok((ScalarExpr::Upper(Box::new(e)), s.to_string()));
+                }
+                "LOWER" if args.len() == 1 => {
+                    let (e, _) = parse_scalar_expr(&args[0], table, resolver)?;
+                    return Ok((ScalarExpr::Lower(Box::new(e)), s.to_string()));
+                }
+                "LENGTH" if args.len() == 1 => {
+                    let (e, _) = parse_scalar_expr(&args[0], table, resolver)?;
+                    return Ok((ScalarExpr::Length(Box::new(e)), s.to_string()));
+                }
+                "ABS" if args.len() == 1 => {
+                    let (e, _) = parse_scalar_expr(&args[0], table, resolver)?;
+                    return Ok((ScalarExpr::Abs(Box::new(e)), s.to_string()));
+                }
+                "ROUND" if args.len() == 1 || args.len() == 2 => {
+                    let (e, _) = parse_scalar_expr(&args[0], table, resolver)?;
+                    let digits = if args.len() == 2 {
+                        Some(
+                            args[1]
+                                .trim()
+                                .parse::<i32>()
+                                .map_err(|_| format!("Invalid ROUND precision: '{}'", args[1]))?,
+                        )
+                    } else {
+                        None
+                    };
+                    return Ok((ScalarExpr::Round(Box::new(e), digits), s.to_string()));
+                }
+                "SUBSTR" | "SUBSTRING" if args.len() == 2 || args.len() == 3 => {
+                    let (e, _) = parse_scalar_expr(&args[0], table, resolver)?;
+                    let start_pos = args[1]
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid SUBSTR start: '{}'", args[1]))?;
+                    let len_opt = if args.len() == 3 {
+                        Some(
+                            args[2]
+                                .trim()
+                                .parse::<usize>()
+                                .map_err(|_| format!("Invalid SUBSTR length: '{}'", args[2]))?,
+                        )
+                    } else {
+                        None
+                    };
+                    return Ok((ScalarExpr::Substr(Box::new(e), start_pos, len_opt), s.to_string()));
+                }
+                "COALESCE" if !args.is_empty() => {
+                    let mut parsed = Vec::with_capacity(args.len());
+                    for a in &args {
+                        let (e, _) = parse_scalar_expr(a, table, resolver)?;
+                        parsed.push(e);
+                    }
+                    return Ok((ScalarExpr::Coalesce(parsed), s.to_string()));
+                }
+                "CONCAT" if !args.is_empty() => {
+                    let mut parsed = Vec::with_capacity(args.len());
+                    for a in &args {
+                        let (e, _) = parse_scalar_expr(a, table, resolver)?;
+                        parsed.push(e);
+                    }
+                    return Ok((ScalarExpr::Concat(parsed), s.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if s.eq_ignore_ascii_case("id") {
+        Ok((ScalarExpr::Id, "id".to_string()))
+    } else if let Some(idx) = table
+        .columns
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(s))
+    {
+        Ok((ScalarExpr::Col(idx), table.columns[idx].clone()))
+    } else {
+        Err(format!("Column '{}' not found in '{}'", s, table.name))
+    }
+}
+
+fn eval_scalar_expr(expr: &ScalarExpr, id: u64, row: &[String]) -> String {
+    match expr {
+        ScalarExpr::Id => id.to_string(),
+        ScalarExpr::Col(idx) => row.get(*idx).cloned().unwrap_or_default(),
+        ScalarExpr::Literal(s) => s.clone(),
+        ScalarExpr::Upper(e) => eval_scalar_expr(e, id, row).to_uppercase(),
+        ScalarExpr::Lower(e) => eval_scalar_expr(e, id, row).to_lowercase(),
+        ScalarExpr::Length(e) => eval_scalar_expr(e, id, row).chars().count().to_string(),
+        ScalarExpr::Abs(e) => {
+            let v = eval_scalar_expr(e, id, row);
+            if let Ok(n) = v.trim().parse::<f64>() {
+                let a = n.abs();
+                if a.fract() == 0.0 && a.abs() < 1e15 {
+                    format!("{}", a as i64)
+                } else {
+                    a.to_string()
+                }
+            } else {
+                v
+            }
+        }
+        ScalarExpr::Round(e, digits) => {
+            let v = eval_scalar_expr(e, id, row);
+            if let Ok(n) = v.trim().parse::<f64>() {
+                let d = digits.unwrap_or(0).clamp(0, 10);
+                let factor = 10f64.powi(d);
+                let r = (n * factor).round() / factor;
+                if d == 0 {
+                    format!("{}", r as i64)
+                } else {
+                    format!("{:.*}", d as usize, r)
+                }
+            } else {
+                v
+            }
+        }
+        ScalarExpr::Substr(e, start_pos, len_opt) => {
+            let v = eval_scalar_expr(e, id, row);
+            let skip = start_pos.saturating_sub(1);
+            let chars = v.chars().skip(skip);
+            match len_opt {
+                Some(len) => chars.take(*len).collect(),
+                None => chars.collect(),
+            }
+        }
+        ScalarExpr::Coalesce(args) => {
+            for a in args {
+                let v = eval_scalar_expr(a, id, row);
+                if !v.is_empty() && !v.eq_ignore_ascii_case("NULL") {
+                    return v;
+                }
+            }
+            String::new()
+        }
+        ScalarExpr::Concat(args) => {
+            let mut out = String::new();
+            for a in args {
+                out.push_str(&eval_scalar_expr(a, id, row));
+            }
+            out
+        }
+        ScalarExpr::Case {
+            branches,
+            else_expr,
+        } => {
+            for (cond, val_expr) in branches {
+                if matches_where_expr(Some(cond), id, row) {
+                    return eval_scalar_expr(val_expr, id, row);
+                }
+            }
+            match else_expr {
+                Some(e) => eval_scalar_expr(e, id, row),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 fn parse_vec(s: &str) -> Option<Vec<f64>> {
     let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
     let vals: Vec<f64> = inner
@@ -1765,6 +2057,27 @@ impl ChunkedRows {
         self.chunks.values().flat_map(|c| c.iter())
     }
 
+    pub fn iter_rev(&self) -> impl Iterator<Item = (&u64, &Vec<String>)> {
+        self.chunks.values().rev().flat_map(|c| c.iter().rev())
+    }
+
+    pub fn range_inclusive(
+        &self,
+        start_id: u64,
+        end_id: u64,
+    ) -> Box<dyn Iterator<Item = (&u64, &Vec<String>)> + '_> {
+        if start_id > end_id {
+            return Box::new(std::iter::empty());
+        }
+        let sc = Self::chunk_id(start_id);
+        let ec = Self::chunk_id(end_id);
+        Box::new(
+            self.chunks
+                .range(sc..=ec)
+                .flat_map(move |(_, c)| c.range(start_id..=end_id)),
+        )
+    }
+
     pub fn values(&self) -> impl Iterator<Item = &Vec<String>> {
         self.chunks.values().flat_map(|c| c.values())
     }
@@ -1866,6 +2179,39 @@ struct MvccState {
     snapshots: VecDeque<(u64, HashMap<String, Arc<Table>>)>,
 }
 
+const QUERY_CACHE_CAPACITY: usize = 256;
+
+#[derive(Debug, Default)]
+struct QueryCache {
+    entries: HashMap<(u64, String), QueryResult>,
+    order: VecDeque<(u64, String)>,
+    hits: u64,
+    misses: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SchemaTableInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub row_count: usize,
+    pub foreign_keys: Vec<ForeignKey>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SchemaIndexInfo {
+    pub name: String,
+    pub kind: &'static str,
+    pub table_name: String,
+    pub col_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SchemaInfo {
+    pub tables: Vec<SchemaTableInfo>,
+    pub views: Vec<(String, String)>,
+    pub indexes: Vec<SchemaIndexInfo>,
+}
+
 /// Dual-Core Embedded Database Engine:
 /// - Core 1 (OLTP): Fast transactional reads/writes + WAL persistence
 /// - Core 2 (OLAP/Analytics): Parallel scans, aggregations, and stats
@@ -1878,6 +2224,8 @@ pub struct LunaEngine {
     secondary_indexes: Arc<RwLock<HashMap<String, SecondaryIndex>>>,
     vector_indexes: Arc<RwLock<HashMap<String, HnswIndex>>>,
     fts_indexes: Arc<RwLock<HashMap<String, FtsIndex>>>,
+    prepared_stmts: Arc<RwLock<HashMap<String, String>>>,
+    query_cache: Arc<Mutex<QueryCache>>,
     tx_state: Arc<Mutex<TransactionState>>,
     mvcc_state: Arc<RwLock<MvccState>>,
     wal_lock: Arc<Mutex<()>>,
@@ -2046,6 +2394,8 @@ impl LunaEngine {
             secondary_indexes: Arc::new(RwLock::new(HashMap::new())),
             vector_indexes: Arc::new(RwLock::new(HashMap::new())),
             fts_indexes: Arc::new(RwLock::new(HashMap::new())),
+            prepared_stmts: Arc::new(RwLock::new(HashMap::new())),
+            query_cache: Arc::new(Mutex::new(QueryCache::default())),
             tx_state: Arc::new(Mutex::new(TransactionState::default())),
             mvcc_state: Arc::new(RwLock::new(MvccState::default())),
             wal_lock: Arc::new(Mutex::new(())),
@@ -2079,6 +2429,11 @@ impl LunaEngine {
         mvcc.snapshots.push_back((v, tables_snap));
         while mvcc.snapshots.len() > MAX_MVCC_VERSIONS {
             mvcc.snapshots.pop_front();
+        }
+        drop(mvcc);
+        if let Ok(mut cache) = self.query_cache.lock() {
+            cache.entries.clear();
+            cache.order.clear();
         }
     }
 
@@ -2265,6 +2620,77 @@ impl LunaEngine {
         out
     }
 
+    pub fn schema_details(&self) -> SchemaInfo {
+        let tables_guard = self.tables.read().unwrap_or_else(|e| e.into_inner());
+        let mut tables: Vec<SchemaTableInfo> = tables_guard
+            .values()
+            .map(|t| SchemaTableInfo {
+                name: t.name.clone(),
+                columns: t.columns.clone(),
+                row_count: t.rows.len(),
+                foreign_keys: t.foreign_keys.clone(),
+            })
+            .collect();
+        tables.sort_by(|a, b| a.name.cmp(&b.name));
+        drop(tables_guard);
+
+        let views_guard = self.views.read().unwrap_or_else(|e| e.into_inner());
+        let mut views: Vec<(String, String)> = views_guard
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        views.sort_by(|a, b| a.0.cmp(&b.0));
+        drop(views_guard);
+
+        let mut indexes = Vec::new();
+        for (name, idx) in self
+            .secondary_indexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            indexes.push(SchemaIndexInfo {
+                name: name.clone(),
+                kind: "BTREE",
+                table_name: idx.table_name.clone(),
+                col_name: idx.col_name.clone(),
+            });
+        }
+        for (name, idx) in self
+            .vector_indexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            indexes.push(SchemaIndexInfo {
+                name: name.clone(),
+                kind: "HNSW",
+                table_name: idx.table_name.clone(),
+                col_name: idx.col_name.clone(),
+            });
+        }
+        for (name, idx) in self
+            .fts_indexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            indexes.push(SchemaIndexInfo {
+                name: name.clone(),
+                kind: "BM25",
+                table_name: idx.table_name.clone(),
+                col_name: idx.col_name.clone(),
+            });
+        }
+        indexes.sort_by(|a, b| a.name.cmp(&b.name));
+
+        SchemaInfo {
+            tables,
+            views,
+            indexes,
+        }
+    }
+
     fn record_history(&self, sql: &str, res: &QueryResult) {
         if let Ok(mut hist) = self.history.lock() {
             if hist.len() >= 50 {
@@ -2293,6 +2719,57 @@ impl LunaEngine {
     }
 
     pub fn execute(&self, sql: &str) -> QueryResult {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let upper = trimmed.to_ascii_uppercase();
+        let is_cacheable = (upper.starts_with("SELECT ") || upper.starts_with("WITH "))
+            && !self
+                .tx_state
+                .lock()
+                .map(|tx| tx.active)
+                .unwrap_or(true);
+        if is_cacheable {
+            let start = Instant::now();
+            let ver = self
+                .mvcc_state
+                .read()
+                .map(|m| m.version)
+                .unwrap_or(0);
+            let key = (ver, trimmed.to_string());
+            if let Ok(mut cache) = self.query_cache.lock() {
+                if let Some(mut cached) = cache.entries.get(&key).cloned() {
+                    cache.hits += 1;
+                    cached.elapsed_us = start.elapsed().as_micros();
+                    drop(cache);
+                    self.record_history(sql, &cached);
+                    return cached;
+                } else {
+                    cache.misses += 1;
+                }
+            }
+            let res = self.execute_internal(sql, true);
+            if res.ok && res.rows.len() <= 2000 {
+                let ver_after = self
+                    .mvcc_state
+                    .read()
+                    .map(|m| m.version)
+                    .unwrap_or(0);
+                if ver_after == ver {
+                    if let Ok(mut cache) = self.query_cache.lock() {
+                        if !cache.entries.contains_key(&key) {
+                            while cache.order.len() >= QUERY_CACHE_CAPACITY {
+                                if let Some(oldest) = cache.order.pop_front() {
+                                    cache.entries.remove(&oldest);
+                                }
+                            }
+                            cache.order.push_back(key.clone());
+                        }
+                        cache.entries.insert(key, res.clone());
+                    }
+                }
+            }
+            self.record_history(sql, &res);
+            return res;
+        }
         let res = self.execute_internal(sql, true);
         self.record_history(sql, &res);
         res
@@ -2884,32 +3361,98 @@ impl LunaEngine {
             None
         };
 
-        let collect_matched_rows = || -> Result<Vec<(u64, &Vec<String>)>, String> {
-            let mut out = Vec::new();
-            if let Some(ref ids) = indexed_ids {
-                for (i, id) in ids.iter().enumerate() {
-                    if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
-                        return Err("Query timeout exceeded".into());
+        fn extract_id_bounds(expr: &WhereExpr) -> Option<(u64, u64)> {
+            match expr {
+                WhereExpr::Compare {
+                    target: WhereTarget::Id,
+                    op,
+                    id_val: Some(v),
+                    ..
+                } => match op {
+                    CompareOp::Eq => Some((*v, *v)),
+                    CompareOp::Ge => Some((*v, u64::MAX)),
+                    CompareOp::Gt => Some((v.saturating_add(1), u64::MAX)),
+                    CompareOp::Le => Some((0, *v)),
+                    CompareOp::Lt => {
+                        if *v == 0 {
+                            Some((1, 0))
+                        } else {
+                            Some((0, *v - 1))
+                        }
                     }
-                    if let Some(r) = table.rows.get(id) {
-                        out.push((*id, r));
+                    _ => None,
+                },
+                WhereExpr::And(a, b) => match (extract_id_bounds(a), extract_id_bounds(b)) {
+                    (Some((a_lo, a_hi)), Some((b_lo, b_hi))) => Some((a_lo.max(b_lo), a_hi.min(b_hi))),
+                    (Some(r), None) | (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                },
+                _ => None,
+            }
+        }
+        let id_range = where_expr.as_ref().and_then(extract_id_bounds);
+
+        let collect_matched_rows_limited =
+            |max_rows: Option<usize>, reverse_id: bool| -> Result<Vec<(u64, &Vec<String>)>, String> {
+                let mut out = match max_rows {
+                    Some(m) => Vec::with_capacity(m.min(1024)),
+                    None => Vec::new(),
+                };
+                if let Some(ref ids) = indexed_ids {
+                    for (i, id) in ids.iter().enumerate() {
+                        if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
+                            return Err("Query timeout exceeded".into());
+                        }
+                        if let Some(r) = table.rows.get(id) {
+                            out.push((*id, r));
+                            if max_rows.is_some_and(|m| out.len() >= m) {
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some((lo, hi)) = id_range {
+                    for (i, (id, vals)) in table.rows.range_inclusive(lo, hi).enumerate() {
+                        if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
+                            return Err("Query timeout exceeded".into());
+                        }
+                        if matches_where_expr(where_expr.as_ref(), *id, vals) {
+                            out.push((*id, vals));
+                            if max_rows.is_some_and(|m| out.len() >= m) {
+                                break;
+                            }
+                        }
+                    }
+                } else if reverse_id {
+                    for (i, (id, vals)) in table.rows.iter_rev().enumerate() {
+                        if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
+                            return Err("Query timeout exceeded".into());
+                        }
+                        if matches_where_expr(where_expr.as_ref(), *id, vals) {
+                            out.push((*id, vals));
+                            if max_rows.is_some_and(|m| out.len() >= m) {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (i, (id, vals)) in table.rows.iter().enumerate() {
+                        if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
+                            return Err("Query timeout exceeded".into());
+                        }
+                        if matches_where_expr(where_expr.as_ref(), *id, vals) {
+                            out.push((*id, vals));
+                            if max_rows.is_some_and(|m| out.len() >= m) {
+                                break;
+                            }
+                        }
                     }
                 }
-            } else {
-                for (i, (id, vals)) in table.rows.iter().enumerate() {
-                    if (i & 63) == 0 && is_timed_out(start, timeout_ms) {
-                        return Err("Query timeout exceeded".into());
-                    }
-                    if matches_where_expr(where_expr.as_ref(), *id, vals) {
-                        out.push((*id, vals));
-                    }
+                if is_timed_out(start, timeout_ms) {
+                    return Err("Query timeout exceeded".into());
                 }
-            }
-            if is_timed_out(start, timeout_ms) {
-                return Err("Query timeout exceeded".into());
-            }
-            Ok(out)
-        };
+                Ok(out)
+            };
+        let collect_matched_rows = || collect_matched_rows_limited(None, false);
 
         // GROUP BY + HAVING
         if let Some(group_col_raw) = group_str {
@@ -3281,9 +3824,13 @@ impl LunaEngine {
 
         let select_upper = select_expr.to_ascii_uppercase();
         if select_upper.starts_with("COUNT(") && select_upper.ends_with(')') {
-            let count = match collect_matched_rows() {
-                Ok(m) => m.len(),
-                Err(msg) => return err_res(msg),
+            let count = if where_expr.is_none() {
+                table.rows.len()
+            } else {
+                match collect_matched_rows() {
+                    Ok(m) => m.len(),
+                    Err(msg) => return err_res(msg),
+                }
             };
             return QueryResult {
                 ok: true,
@@ -3393,26 +3940,21 @@ impl LunaEngine {
             };
         }
 
-        // Parse projection
-        let proj_indices: Option<Vec<Option<usize>>> = if select_expr == "*" {
+        // Parse projection (columns, scalar functions, CASE WHEN, and optional AS aliases)
+        let proj_exprs: Option<Vec<(ScalarExpr, String)>> = if select_expr == "*" {
             None
         } else {
-            let mut indices = Vec::new();
-            for p in select_expr.split(',') {
-                let pname = p.trim();
-                if pname.eq_ignore_ascii_case("id") {
-                    indices.push(None);
-                } else if let Some(idx) = table
-                    .columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(pname))
-                {
-                    indices.push(Some(idx));
-                } else {
-                    return err_res(format!("Column '{}' not found in '{}'", pname, table.name));
+            let mut exprs = Vec::new();
+            for item in split_sql_items_top_level(select_expr) {
+                let (expr_str, alias_opt) = split_select_alias(&item);
+                match parse_scalar_expr(expr_str, table, &resolver) {
+                    Ok((expr, default_name)) => {
+                        exprs.push((expr, alias_opt.unwrap_or(default_name)));
+                    }
+                    Err(msg) => return err_res(msg),
                 }
             }
-            Some(indices)
+            Some(exprs)
         };
 
         // Parse ORDER BY
@@ -3450,7 +3992,7 @@ impl LunaEngine {
             None
         };
 
-        let cols = match &proj_indices {
+        let cols = match &proj_exprs {
             None => {
                 if is_view {
                     table.columns.clone()
@@ -3460,46 +4002,49 @@ impl LunaEngine {
                     c
                 }
             }
-            Some(indices) => indices
-                .iter()
-                .map(|opt| match opt {
-                    None => "id".to_string(),
-                    Some(idx) => table.columns[*idx].clone(),
-                })
-                .collect(),
+            Some(exprs) => exprs.iter().map(|(_, name)| name.clone()).collect(),
         };
 
-        let mut matched_rows = match collect_matched_rows() {
+        let skip = offset_m.unwrap_or(0);
+        let already_id_asc = order_spec.is_none() || order_spec == Some((None, false));
+        let fast_id_desc = order_spec == Some((None, true)) && indexed_ids.is_none() && id_range.is_none();
+        let max_needed = if already_id_asc || fast_id_desc {
+            limit_n.map(|lim| skip.saturating_add(lim))
+        } else {
+            None
+        };
+        let mut matched_rows = match collect_matched_rows_limited(max_needed, fast_id_desc) {
             Ok(m) => m,
             Err(msg) => return err_res(msg),
         };
 
         if let Some((ord_col, desc)) = order_spec {
-            matched_rows.sort_by(|a, b| {
-                let cmp = match ord_col {
-                    None => a.0.cmp(&b.0),
-                    Some(idx) => {
-                        let va = a.1.get(idx).map(|s| s.as_str()).unwrap_or("");
-                        let vb = b.1.get(idx).map(|s| s.as_str()).unwrap_or("");
-                        match (va.trim().parse::<f64>(), vb.trim().parse::<f64>()) {
-                            (Ok(na), Ok(nb)) => {
-                                na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+            if !(already_id_asc || fast_id_desc) {
+                matched_rows.sort_by(|a, b| {
+                    let cmp = match ord_col {
+                        None => a.0.cmp(&b.0),
+                        Some(idx) => {
+                            let va = a.1.get(idx).map(|s| s.as_str()).unwrap_or("");
+                            let vb = b.1.get(idx).map(|s| s.as_str()).unwrap_or("");
+                            match (va.trim().parse::<f64>(), vb.trim().parse::<f64>()) {
+                                (Ok(na), Ok(nb)) => {
+                                    na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+                                }
+                                _ => va.cmp(vb),
                             }
-                            _ => va.cmp(vb),
                         }
+                    };
+                    if desc {
+                        cmp.reverse()
+                    } else {
+                        cmp
                     }
-                };
-                if desc {
-                    cmp.reverse()
-                } else {
-                    cmp
-                }
-            });
+                });
+            }
         }
 
-        let skip = offset_m.unwrap_or(0);
         let iter = matched_rows.into_iter().skip(skip);
-        let project_row = |(id, vals): (u64, &Vec<String>)| match &proj_indices {
+        let project_row = |(id, vals): (u64, &Vec<String>)| match &proj_exprs {
             None => {
                 if is_view {
                     vals.clone()
@@ -3509,12 +4054,9 @@ impl LunaEngine {
                     r
                 }
             }
-            Some(indices) => indices
+            Some(exprs) => exprs
                 .iter()
-                .map(|opt| match opt {
-                    None => id.to_string(),
-                    Some(idx) => vals.get(*idx).cloned().unwrap_or_default(),
-                })
+                .map(|(expr, _)| eval_scalar_expr(expr, id, vals))
                 .collect(),
         };
         let rows: Vec<Vec<String>> = match limit_n {
@@ -3628,6 +4170,257 @@ impl LunaEngine {
                 res.elapsed_us = start.elapsed().as_micros();
                 res.message = format!("{} distinct row(s) returned.", cnt);
             }
+            return res;
+        }
+
+        if upper == "SHOW CACHE STATS" {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let (entries, hits, misses) = match self.query_cache.lock() {
+                Ok(c) => (c.entries.len(), c.hits, c.misses),
+                Err(e) => {
+                    let c = e.into_inner();
+                    (c.entries.len(), c.hits, c.misses)
+                }
+            };
+            let total = hits + misses;
+            let rate = if total == 0 {
+                "0.0".to_string()
+            } else {
+                format!("{:.1}", (hits as f64 * 100.0) / (total as f64))
+            };
+            return QueryResult {
+                ok: true,
+                engine_core: "OLAP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![
+                    "entries".into(),
+                    "capacity".into(),
+                    "hits".into(),
+                    "misses".into(),
+                    "hit_rate_pct".into(),
+                ],
+                rows: vec![vec![
+                    entries.to_string(),
+                    QUERY_CACHE_CAPACITY.to_string(),
+                    hits.to_string(),
+                    misses.to_string(),
+                    rate,
+                ]],
+                message: format!("Query cache: {}/{} entries, {} hits, {} misses.", entries, QUERY_CACHE_CAPACITY, hits, misses),
+            };
+        }
+
+        if upper == "CLEAR CACHE" {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let cleared = if let Ok(mut c) = self.query_cache.lock() {
+                let n = c.entries.len();
+                c.entries.clear();
+                c.order.clear();
+                c.hits = 0;
+                c.misses = 0;
+                n
+            } else {
+                0
+            };
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Cleared {} cached query result(s).", cleared),
+            };
+        }
+
+        if upper.starts_with("PREPARE ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let rest = trimmed[8..].trim();
+            let Some(as_idx) = find_word_outside_quotes_and_parens(rest, "AS") else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Syntax error: expected PREPARE <name> AS <sql>".into(),
+                };
+            };
+            let name = rest[..as_idx].trim();
+            let tmpl = rest[as_idx + 2..].trim();
+            let valid_name = !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid_name || tmpl.is_empty() {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: "Invalid PREPARE statement name or empty body.".into(),
+                };
+            }
+            self.prepared_stmts
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(name.to_ascii_lowercase(), tmpl.to_string());
+            return QueryResult {
+                ok: true,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: format!("Prepared statement '{}' registered.", name),
+            };
+        }
+
+        if upper.starts_with("DEALLOCATE ") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let mut rest = trimmed[11..].trim();
+            if rest.to_ascii_uppercase().starts_with("PREPARE ") {
+                rest = rest[8..].trim();
+            }
+            let key = rest.to_ascii_lowercase();
+            let removed = self
+                .prepared_stmts
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key)
+                .is_some();
+            return QueryResult {
+                ok: removed,
+                engine_core: "OLTP-Core",
+                elapsed_us: start.elapsed().as_micros(),
+                columns: vec![],
+                rows: vec![],
+                message: if removed {
+                    format!("Prepared statement '{}' deallocated.", rest)
+                } else {
+                    format!("Prepared statement '{}' not found.", rest)
+                },
+            };
+        }
+
+        if upper.starts_with("EXECUTE ") {
+            let rest = trimmed[8..].trim();
+            let (name, args_raw) = if let Some(lp) = rest.find('(') {
+                if !rest.ends_with(')') {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "OLTP-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: "Syntax error: unmatched '(' in EXECUTE".into(),
+                    };
+                }
+                (rest[..lp].trim(), Some(&rest[lp + 1..rest.len() - 1]))
+            } else {
+                (rest, None)
+            };
+            let tmpl = self
+                .prepared_stmts
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&name.to_ascii_lowercase())
+                .cloned();
+            let Some(template) = tmpl else {
+                return QueryResult {
+                    ok: false,
+                    engine_core: "OLTP-Core",
+                    elapsed_us: start.elapsed().as_micros(),
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Prepared statement '{}' not found.", name),
+                };
+            };
+            let formatted_args: Vec<String> = match args_raw {
+                Some(raw) if !raw.trim().is_empty() => split_sql_items_top_level(raw)
+                    .into_iter()
+                    .map(|a| {
+                        let t = a.trim();
+                        if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
+                            let inner = unquote_sql_val(t);
+                            format!("'{}'", inner.replace('\'', "''"))
+                        } else if t.eq_ignore_ascii_case("NULL") {
+                            "NULL".to_string()
+                        } else if t.parse::<i64>().is_ok()
+                            || t.parse::<f64>().is_ok_and(|f| f.is_finite())
+                        {
+                            t.to_string()
+                        } else {
+                            let inner = unquote_sql_val(t);
+                            format!("'{}'", inner.replace('\'', "''"))
+                        }
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let mut bound = String::with_capacity(template.len() + 32);
+            let mut in_sq = false;
+            let mut pos_idx = 0usize;
+            let chars: Vec<char> = template.chars().collect();
+            let mut ci = 0usize;
+            while ci < chars.len() {
+                let ch = chars[ci];
+                if ch == '\'' {
+                    in_sq = !in_sq;
+                    bound.push(ch);
+                    ci += 1;
+                } else if !in_sq && ch == '?' {
+                    if pos_idx >= formatted_args.len() {
+                        return QueryResult {
+                            ok: false,
+                            engine_core: "OLTP-Core",
+                            elapsed_us: start.elapsed().as_micros(),
+                            columns: vec![],
+                            rows: vec![],
+                            message: format!(
+                                "Missing parameter #{} for prepared statement '{}'",
+                                pos_idx + 1,
+                                name
+                            ),
+                        };
+                    }
+                    bound.push_str(&formatted_args[pos_idx]);
+                    pos_idx += 1;
+                    ci += 1;
+                } else if !in_sq && ch == '$' {
+                    let mut j = ci + 1;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > ci + 1 {
+                        let num_str: String = chars[ci + 1..j].iter().collect();
+                        let pnum = num_str.parse::<usize>().unwrap_or(0);
+                        if pnum == 0 || pnum > formatted_args.len() {
+                            return QueryResult {
+                                ok: false,
+                                engine_core: "OLTP-Core",
+                                elapsed_us: start.elapsed().as_micros(),
+                                columns: vec![],
+                                rows: vec![],
+                                message: format!(
+                                    "Invalid parameter ${} for prepared statement '{}'",
+                                    pnum, name
+                                ),
+                            };
+                        }
+                        bound.push_str(&formatted_args[pnum - 1]);
+                        ci = j;
+                    } else {
+                        bound.push(ch);
+                        ci += 1;
+                    }
+                } else {
+                    bound.push(ch);
+                    ci += 1;
+                }
+            }
+            let mut res = self.execute_internal(&bound, write_wal);
+            res.elapsed_us = start.elapsed().as_micros();
             return res;
         }
 

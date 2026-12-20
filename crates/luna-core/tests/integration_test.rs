@@ -1081,3 +1081,270 @@ fn test_distinct_union_and_with_cte() {
     assert!(cte.ok, "WITH CTE failed: {}", cte.message);
     assert_eq!(cte.rows.len(), 2);
 }
+
+#[test]
+fn test_fast_paths_count_id_range_and_limit_offset_desc() {
+    let tmp = TempDb::new("luna_test_fast_paths");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE fp (val)").ok);
+
+    let mut batch = String::new();
+    for i in 1..=1500 {
+        batch.push_str(&format!("INSERT INTO fp VALUES ('row_{}');\n", i));
+    }
+    assert!(eng.execute_batch(&batch).ok);
+
+    // O(1) COUNT(*) fast path
+    let cnt = eng.execute("SELECT COUNT(*) FROM fp");
+    assert!(cnt.ok, "COUNT(*) failed: {}", cnt.message);
+    assert_eq!(cnt.rows, vec![vec!["1500"]]);
+
+    // ID range scan crossing the 1024-row ChunkedRows boundary
+    let rng = eng.execute("SELECT id FROM fp WHERE id BETWEEN 1020 AND 1030 ORDER BY id ASC");
+    assert!(rng.ok, "BETWEEN id range failed: {}", rng.message);
+    let expected_rng: Vec<Vec<String>> = (1020..=1030).map(|i| vec![i.to_string()]).collect();
+    assert_eq!(rng.rows, expected_rng);
+
+    // Compound ID bounds + DESC ordering
+    let rng_desc = eng.execute("SELECT id FROM fp WHERE id >= 1495 AND id < 1500 ORDER BY id DESC");
+    assert!(rng_desc.ok, "id >= AND id < DESC failed: {}", rng_desc.message);
+    assert_eq!(
+        rng_desc.rows,
+        vec![
+            vec!["1499"],
+            vec!["1498"],
+            vec!["1497"],
+            vec!["1496"],
+            vec!["1495"]
+        ]
+    );
+
+    // Inverted / empty ID range must not panic
+    let empty_rng = eng.execute("SELECT id FROM fp WHERE id > 2000 AND id < 100");
+    assert!(empty_rng.ok, "empty id range failed: {}", empty_rng.message);
+    assert!(empty_rng.rows.is_empty());
+
+    // Early-exit ORDER BY id DESC LIMIT / OFFSET
+    let desc_lim = eng.execute("SELECT id FROM fp ORDER BY id DESC LIMIT 3 OFFSET 2");
+    assert!(desc_lim.ok, "ORDER BY id DESC LIMIT/OFFSET failed: {}", desc_lim.message);
+    assert_eq!(desc_lim.rows, vec![vec!["1498"], vec!["1497"], vec!["1496"]]);
+
+    // Early-exit ORDER BY id ASC LIMIT / OFFSET crossing chunk boundary
+    let asc_lim = eng.execute("SELECT id FROM fp ORDER BY id ASC LIMIT 3 OFFSET 1023");
+    assert!(asc_lim.ok, "ORDER BY id ASC LIMIT/OFFSET failed: {}", asc_lim.message);
+    assert_eq!(asc_lim.rows, vec![vec!["1024"], vec!["1025"], vec!["1026"]]);
+}
+
+#[test]
+fn test_mvcc_query_cache_and_invalidation() {
+    let tmp = TempDb::new("luna_test_query_cache");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE ctab (name, grp)").ok);
+    assert!(eng.execute("INSERT INTO ctab VALUES ('Ali', 'a')").ok);
+    assert!(eng.execute("INSERT INTO ctab VALUES ('Veli', 'b')").ok);
+
+    // First SELECT -> cache miss & insert
+    let r1 = eng.execute("SELECT name FROM ctab WHERE grp = 'a'");
+    assert!(r1.ok);
+    assert_eq!(r1.rows, vec![vec!["Ali"]]);
+
+    // Second identical SELECT -> cache hit
+    let r2 = eng.execute("SELECT name FROM ctab WHERE grp = 'a'");
+    assert!(r2.ok);
+    assert_eq!(r2.rows, vec![vec!["Ali"]]);
+
+    let stats1 = eng.execute("SHOW CACHE STATS");
+    assert!(stats1.ok, "SHOW CACHE STATS failed: {}", stats1.message);
+    assert_eq!(
+        stats1.columns,
+        vec!["entries", "capacity", "hits", "misses", "hit_rate_pct"]
+    );
+    let entries1: usize = stats1.rows[0][0].parse().unwrap();
+    let hits1: u64 = stats1.rows[0][2].parse().unwrap();
+    let misses1: u64 = stats1.rows[0][3].parse().unwrap();
+    assert!(entries1 >= 1, "expected cached entry");
+    assert!(hits1 >= 1, "expected at least 1 cache hit, got {}", hits1);
+    assert!(misses1 >= 1, "expected at least 1 cache miss, got {}", misses1);
+
+    // Any write bumps MVCC version and invalidates stale cache entries
+    assert!(eng.execute("INSERT INTO ctab VALUES ('Ayse', 'a')").ok);
+    let r3 = eng.execute("SELECT name FROM ctab WHERE grp = 'a' ORDER BY id ASC");
+    assert!(r3.ok);
+    assert_eq!(r3.rows, vec![vec!["Ali"], vec!["Ayse"]]);
+
+    // Original query without ORDER BY must also see updated rows (not stale cached 1 row)
+    let r4 = eng.execute("SELECT name FROM ctab WHERE grp = 'a'");
+    assert!(r4.ok);
+    assert_eq!(r4.rows.len(), 2);
+
+    // CLEAR CACHE resets entries and counters
+    let clr = eng.execute("CLEAR CACHE");
+    assert!(clr.ok, "CLEAR CACHE failed: {}", clr.message);
+    let stats2 = eng.execute("SHOW CACHE STATS");
+    assert_eq!(stats2.rows[0][0], "0");
+    assert_eq!(stats2.rows[0][2], "0");
+    assert_eq!(stats2.rows[0][3], "0");
+}
+
+#[test]
+fn test_prepare_execute_deallocate_and_injection_safety() {
+    let tmp = TempDb::new("luna_test_prepared");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE emp (name, role)").ok);
+    assert!(eng.execute("INSERT INTO emp VALUES ('Ali', 'Admin')").ok);
+    assert!(eng.execute("INSERT INTO emp VALUES ('Veli', 'User')").ok);
+    assert!(eng.execute("INSERT INTO emp VALUES ('O''Brien', 'User')").ok);
+
+    // Positional '?' placeholder
+    assert!(
+        eng.execute("PREPARE find_role AS SELECT name FROM emp WHERE role = ?")
+            .ok
+    );
+    let r1 = eng.execute("EXECUTE find_role('Admin')");
+    assert!(r1.ok, "EXECUTE find_role failed: {}", r1.message);
+    assert_eq!(r1.rows, vec![vec!["Ali"]]);
+
+    // Numbered '$1', '$2' placeholders
+    assert!(
+        eng.execute("PREPARE find_range AS SELECT name FROM emp WHERE id >= $1 AND role = $2 ORDER BY id ASC")
+            .ok
+    );
+    let r2 = eng.execute("EXECUTE find_range(2, 'User')");
+    assert!(r2.ok, "EXECUTE find_range failed: {}", r2.message);
+    assert_eq!(r2.rows, vec![vec!["Veli"], vec!["O'Brien"]]);
+
+    // Quotes inside bound string must be escaped safely (no SQL injection)
+    assert!(
+        eng.execute("PREPARE find_name AS SELECT name FROM emp WHERE name = ?")
+            .ok
+    );
+    let inj = eng.execute("EXECUTE find_name('nobody'' OR ''1''=''1')");
+    assert!(inj.ok, "injection test query failed: {}", inj.message);
+    assert!(
+        inj.rows.is_empty(),
+        "SQL injection payload must be treated as literal string, got {:?}",
+        inj.rows
+    );
+
+    let obrien = eng.execute("EXECUTE find_name('O''Brien')");
+    assert!(obrien.ok, "escaped apostrophe lookup failed: {}", obrien.message);
+    assert_eq!(obrien.rows, vec![vec!["O'Brien"]]);
+
+    // Missing parameter returns error
+    assert!(!eng.execute("EXECUTE find_role()").ok);
+
+    // DEALLOCATE removes prepared statement
+    assert!(eng.execute("DEALLOCATE PREPARE find_role").ok);
+    assert!(!eng.execute("EXECUTE find_role('Admin')").ok);
+}
+
+#[test]
+fn test_scalar_functions_case_when_and_aliases() {
+    let tmp = TempDb::new("luna_test_scalar_case");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE scores (name, nick, role, delta, score)").ok);
+    assert!(
+        eng.execute("INSERT INTO scores VALUES ('Alice', '', 'admin', '-12.5', '95.67')")
+            .ok
+    );
+    assert!(
+        eng.execute("INSERT INTO scores VALUES ('Bob', 'Bobby', 'dev', '7', '74.24')")
+            .ok
+    );
+    assert!(
+        eng.execute("INSERT INTO scores VALUES ('Cara', 'NULL', 'qa', '-3', '55.0')")
+            .ok
+    );
+
+    let res = eng.execute(
+        "SELECT UPPER(name) AS uname, LOWER(role) AS lrole, LENGTH(name) AS nlen, COALESCE(nick, 'N/A') AS dnick, ABS(delta) AS adelta, ROUND(score, 1) AS rscore, SUBSTR(name, 1, 3) AS pref, CONCAT(name, '-', role) AS tag, CASE WHEN score >= 90 THEN 'A' WHEN score >= 70 THEN 'B' ELSE 'C' END AS grade FROM scores ORDER BY id ASC",
+    );
+    assert!(res.ok, "scalar/CASE SELECT failed: {}", res.message);
+    assert_eq!(
+        res.columns,
+        vec![
+            "uname", "lrole", "nlen", "dnick", "adelta", "rscore", "pref", "tag", "grade"
+        ]
+    );
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                "ALICE",
+                "admin",
+                "5",
+                "N/A",
+                "12.5",
+                "95.7",
+                "Ali",
+                "Alice-admin",
+                "A"
+            ],
+            vec![
+                "BOB",
+                "dev",
+                "3",
+                "Bobby",
+                "7",
+                "74.2",
+                "Bob",
+                "Bob-dev",
+                "B"
+            ],
+            vec![
+                "CARA",
+                "qa",
+                "4",
+                "N/A",
+                "3",
+                "55.0",
+                "Car",
+                "Cara-qa",
+                "C"
+            ],
+        ]
+    );
+}
+
+#[test]
+fn test_schema_details_reports_fks_views_and_indexes() {
+    let tmp = TempDb::new("luna_test_schema_details");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE depts (code TEXT PRIMARY KEY, title)").ok);
+    assert!(
+        eng.execute(
+            "CREATE TABLE staff (name, dept_code, bio, emb, FOREIGN KEY (dept_code) REFERENCES depts(code))"
+        )
+        .ok
+    );
+    assert!(eng.execute("INSERT INTO depts VALUES ('eng', 'Engineering')").ok);
+    assert!(
+        eng.execute("INSERT INTO staff VALUES ('Ali', 'eng', 'rust systems', '[1.0, 0.0]')")
+            .ok
+    );
+    assert!(eng.execute("CREATE INDEX idx_staff_name ON staff (name)").ok);
+    assert!(eng.execute("CREATE VECTOR INDEX idx_staff_emb ON staff (emb)").ok);
+    assert!(eng.execute("CREATE FTS INDEX idx_staff_bio ON staff (bio)").ok);
+    assert!(
+        eng.execute("CREATE VIEW v_eng AS SELECT name FROM staff WHERE dept_code = 'eng'")
+            .ok
+    );
+
+    let info = eng.schema_details();
+    assert_eq!(info.tables.len(), 2);
+    let staff = info.tables.iter().find(|t| t.name == "staff").expect("staff table");
+    assert_eq!(staff.row_count, 1);
+    assert_eq!(staff.foreign_keys.len(), 1);
+    assert_eq!(staff.foreign_keys[0].col_name, "dept_code");
+    assert_eq!(staff.foreign_keys[0].ref_table, "depts");
+    assert_eq!(staff.foreign_keys[0].ref_col, "code");
+
+    assert_eq!(info.views.len(), 1);
+    assert_eq!(info.views[0].0, "v_eng");
+
+    assert_eq!(info.indexes.len(), 3);
+    assert!(info.indexes.iter().any(|i| i.kind == "BTREE" && i.name == "idx_staff_name"));
+    assert!(info.indexes.iter().any(|i| i.kind == "HNSW" && i.name == "idx_staff_emb"));
+    assert!(info.indexes.iter().any(|i| i.kind == "BM25" && i.name == "idx_staff_bio"));
+}
+
