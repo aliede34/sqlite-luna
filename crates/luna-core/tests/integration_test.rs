@@ -2014,3 +2014,52 @@ fn test_live_restore_security_confinement_and_corrupt_backup_isolation() {
     let _ = std::fs::remove_file(&valid_path);
     let _ = std::fs::remove_file(&corrupt_path);
 }
+
+#[test]
+fn test_live_restore_replaces_triggers() {
+    let tmp = TempDb::new("luna_live_restore_triggers");
+    let bak_name = format!("luna_restore_triggers_{}.bak", std::process::id());
+    let bak_path = tmp.db.parent().unwrap().join(&bak_name);
+
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+        assert!(eng.execute("CREATE TABLE items (v)").ok);
+        assert!(eng.execute("CREATE TABLE audit_a (msg)").ok);
+        assert!(eng.execute("CREATE TABLE audit_b (msg)").ok);
+
+        // State A: only trg_a exists
+        let t_a = eng.execute(
+            "CREATE TRIGGER trg_a AFTER INSERT ON items BEGIN INSERT INTO audit_a VALUES ('from_a'); END",
+        );
+        assert!(t_a.ok, "CREATE TRIGGER trg_a failed: {}", t_a.message);
+
+        let b = eng.execute(&format!("BACKUP '{}'", bak_name));
+        assert!(b.ok, "BACKUP failed: {}", b.message);
+
+        // State B: replace trg_a with trg_b
+        assert!(eng.execute("DROP TRIGGER trg_a").ok);
+        let t_b = eng.execute(
+            "CREATE TRIGGER trg_b AFTER INSERT ON items BEGIN INSERT INTO audit_b VALUES ('from_b'); END",
+        );
+        assert!(t_b.ok, "CREATE TRIGGER trg_b failed: {}", t_b.message);
+
+        assert!(eng.execute("INSERT INTO items VALUES ('in_b')").ok);
+        assert_eq!(eng.execute("SELECT COUNT(*) FROM audit_a").rows[0][0], "0");
+        assert_eq!(eng.execute("SELECT COUNT(*) FROM audit_b").rows[0][0], "1");
+
+        // Restore State A
+        let r = eng.execute(&format!("RESTORE '{}'", bak_name));
+        assert!(r.ok, "RESTORE failed: {}", r.message);
+
+        // After restore, only trg_a should be active and trg_b must be gone
+        assert!(eng.execute("INSERT INTO items VALUES ('after_restore')").ok);
+        assert_eq!(
+            eng.execute("SELECT msg FROM audit_a").rows,
+            vec![vec!["from_a"]]
+        );
+        assert_eq!(eng.execute("SELECT COUNT(*) FROM audit_b").rows[0][0], "0");
+    }
+
+    let _ = std::fs::remove_file(&bak_path);
+}
+
