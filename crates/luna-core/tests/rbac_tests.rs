@@ -100,3 +100,72 @@ fn test_rbac_sql_commands_and_enforcement() {
     let _ = std::fs::remove_file(format!("{}.wal", path.display()));
     let _ = std::fs::remove_file(format!("{}.wal.pages", path.display()));
 }
+
+#[test]
+fn test_rbac_prepared_statement_enforcement() {
+    let path = temp_db_path("prepared_rbac");
+    let engine = LunaEngine::open(&path).expect("open engine");
+
+    let res = engine.execute("CREATE TABLE items (name TEXT)");
+    assert!(res.ok, "create table failed: {}", res.message);
+
+    let admin_res = engine.execute("CREATE TOKEN ops ROLE admin");
+    assert!(admin_res.ok, "create admin token: {}", admin_res.message);
+    let admin_token = admin_res.rows[0][2].clone();
+
+    let rw_res = engine.execute("CREATE TOKEN app ROLE readwrite");
+    assert!(rw_res.ok, "create rw token: {}", rw_res.message);
+    let rw_token = rw_res.rows[0][2].clone();
+
+    // ReadWrite must not be able to PREPARE DDL statements
+    let r = engine.execute_with_token("PREPARE drop_items AS DROP TABLE items", &rw_token);
+    assert!(!r.ok, "rw prepare DROP TABLE must be denied");
+    assert!(
+        r.message.contains("Permission denied"),
+        "expected permission denied, got: {}",
+        r.message
+    );
+
+    let r = engine.execute_with_token("PREPARE make_tbl AS CREATE TABLE evil (x INT)", &rw_token);
+    assert!(!r.ok, "rw prepare CREATE TABLE must be denied");
+
+    // Even if admin prepares a DDL statement, ReadWrite must not be able to EXECUTE it
+    let r = engine.execute_with_token("PREPARE admin_drop AS DROP TABLE items", &admin_token);
+    assert!(r.ok, "admin prepare DROP TABLE should succeed: {}", r.message);
+
+    let r = engine.execute_with_token("EXECUTE admin_drop", &rw_token);
+    assert!(!r.ok, "rw execute admin-prepared DROP TABLE must be denied");
+    assert!(
+        r.message.contains("Permission denied"),
+        "expected permission denied, got: {}",
+        r.message
+    );
+
+    // Allowed DML (INSERT / SELECT) via PREPARE/EXECUTE still works for ReadWrite
+    let r = engine.execute_with_token(
+        "PREPARE ins_item AS INSERT INTO items (name) VALUES (?)",
+        &rw_token,
+    );
+    assert!(r.ok, "rw prepare INSERT should succeed: {}", r.message);
+
+    let r = engine.execute_with_token("EXECUTE ins_item('alpha')", &rw_token);
+    assert!(r.ok, "rw execute INSERT should succeed: {}", r.message);
+
+    let r = engine.execute_with_token("PREPARE sel_items AS SELECT name FROM items", &rw_token);
+    assert!(r.ok, "rw prepare SELECT should succeed: {}", r.message);
+
+    let r = engine.execute_with_token("EXECUTE sel_items", &rw_token);
+    assert!(r.ok, "rw execute SELECT should succeed: {}", r.message);
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0][0], "alpha");
+
+    // Admin can still execute the admin-prepared DDL statement
+    let r = engine.execute_with_token("EXECUTE admin_drop", &admin_token);
+    assert!(r.ok, "admin execute DROP TABLE should succeed: {}", r.message);
+
+    drop(engine);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}.wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}.wal.pages", path.display()));
+}
+

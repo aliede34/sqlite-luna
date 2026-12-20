@@ -2646,6 +2646,7 @@ const MAX_EXEC_DEPTH: usize = 8;
 
 thread_local! {
     static CURRENT_SESSION_ID: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static CURRENT_RBAC_ROLE: std::cell::Cell<Option<rbac::Role>> = const { std::cell::Cell::new(None) };
     static EXEC_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REPLAYING_WAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ACTIVE_CTES: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
@@ -2720,6 +2721,13 @@ struct SessionGuard(Option<u64>);
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         CURRENT_SESSION_ID.with(|c| c.set(self.0));
+    }
+}
+
+struct RbacRoleGuard(Option<rbac::Role>);
+impl Drop for RbacRoleGuard {
+    fn drop(&mut self) {
+        CURRENT_RBAC_ROLE.with(|c| c.set(self.0));
     }
 }
 
@@ -3667,6 +3675,8 @@ impl LunaEngine {
                 ),
             };
         }
+        let prev_role = CURRENT_RBAC_ROLE.with(|c| c.replace(Some(role)));
+        let _role_guard = RbacRoleGuard(prev_role);
         self.execute(sql)
     }
 
@@ -5523,6 +5533,21 @@ impl LunaEngine {
                     message: "Invalid PREPARE statement name or empty body.".into(),
                 };
             }
+            if let Some(role) = CURRENT_RBAC_ROLE.with(|c| c.get()) {
+                if !rbac::can_execute_sql(role, tmpl) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "RBAC-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!(
+                            "Permission denied: role '{}' is not allowed to prepare this statement.",
+                            role.as_str()
+                        ),
+                    };
+                }
+            }
             self.prepared_stmts
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5678,6 +5703,21 @@ impl LunaEngine {
                 } else {
                     bound.push(ch);
                     ci += 1;
+                }
+            }
+            if let Some(role) = CURRENT_RBAC_ROLE.with(|c| c.get()) {
+                if !rbac::can_execute_sql(role, &bound) {
+                    return QueryResult {
+                        ok: false,
+                        engine_core: "RBAC-Core",
+                        elapsed_us: start.elapsed().as_micros(),
+                        columns: vec![],
+                        rows: vec![],
+                        message: format!(
+                            "Permission denied: role '{}' is not allowed to execute this prepared statement.",
+                            role.as_str()
+                        ),
+                    };
                 }
             }
             let mut res = self.execute_internal(&bound, write_wal);
@@ -6939,6 +6979,11 @@ impl LunaEngine {
                     .fts_indexes
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
+                *dst = std::mem::take(&mut *src);
+            }
+            {
+                let mut dst = self.triggers.write().unwrap_or_else(|e| e.into_inner());
+                let mut src = staging.triggers.write().unwrap_or_else(|e| e.into_inner());
                 *dst = std::mem::take(&mut *src);
             }
             drop(_guard);
