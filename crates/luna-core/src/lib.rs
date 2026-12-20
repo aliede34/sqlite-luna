@@ -1,4 +1,5 @@
 pub mod pager;
+pub mod stats;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -2424,6 +2425,7 @@ pub struct LunaEngine {
     vector_indexes: Arc<RwLock<HashMap<String, HnswIndex>>>,
     fts_indexes: Arc<RwLock<HashMap<String, FtsIndex>>>,
     prepared_stmts: Arc<RwLock<HashMap<String, String>>>,
+    table_stats: Arc<stats::StatsCatalog>,
     query_cache: Arc<Mutex<QueryCache>>,
     tx_state: Arc<Mutex<TransactionState>>,
     mvcc_state: Arc<RwLock<MvccState>>,
@@ -2595,6 +2597,7 @@ impl LunaEngine {
             vector_indexes: Arc::new(RwLock::new(HashMap::new())),
             fts_indexes: Arc::new(RwLock::new(HashMap::new())),
             prepared_stmts: Arc::new(RwLock::new(HashMap::new())),
+            table_stats: Arc::new(stats::StatsCatalog::new()),
             query_cache: Arc::new(Mutex::new(QueryCache::default())),
             tx_state: Arc::new(Mutex::new(TransactionState::default())),
             mvcc_state: Arc::new(RwLock::new(MvccState::default())),
@@ -5495,6 +5498,23 @@ impl LunaEngine {
                     };
                 }
             }
+        }
+
+        if upper.starts_with("ANALYZE TABLE ") {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let tables = self.tables.read().unwrap();
+            return stats::execute_analyze_table(&tables, &self.table_stats, &trimmed[14..], start);
+        }
+
+        if upper.starts_with("SHOW TABLE STATS ") {
+            self.olap_queries.fetch_add(1, Ordering::Relaxed);
+            let tables = self.tables.read().unwrap();
+            return stats::execute_show_table_stats(
+                &tables,
+                &self.table_stats,
+                &trimmed[17..],
+                start,
+            );
         }
 
         if upper == "SHOW PAGER STATS" {
