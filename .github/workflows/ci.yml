@@ -4,13 +4,21 @@ on:
   push:
     branches:
       - main
+      - dev
   pull_request:
     branches:
       - main
+      - dev
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,7 +36,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Check Python SDK syntax
-        run: python3 -m py_compile sdk/sqlite_luna.py
+        run: python -m py_compile sdk/sqlite_luna.py
 
       - name: Check JavaScript SDK syntax
         run: node --check sdk/sqlite_luna.js

@@ -584,7 +584,7 @@ const WEB_HTML: &str = r#"<!DOCTYPE html>
     <main class="main-area">
       <!-- Tabs -->
       <div class="bg-body border-bottom px-3 pt-2 flex-shrink-0">
-        <ul class="nav nav-tabs border-bottom-0 flex-nowrap overflow-auto" id="studio-tabs">
+        <ul class="nav nav-tabs border-bottom-0 flex-wrap" id="studio-tabs">
           <li class="nav-item"><button class="nav-link active text-nowrap" data-tab="browse" onclick="switchTab('browse')"><i class="bi bi-table me-1"></i>Gözat</button></li>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="structure" onclick="switchTab('structure')"><i class="bi bi-diagram-2 me-1"></i>Yapı</button></li>
           <li class="nav-item"><button class="nav-link text-nowrap" data-tab="sql" onclick="switchTab('sql')"><i class="bi bi-terminal me-1"></i>SQL</button></li>

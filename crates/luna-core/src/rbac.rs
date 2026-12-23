@@ -85,18 +85,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Generates a random `luna_<32 hex chars>` token using std-only entropy.
 fn generate_token_secret() -> String {
     let mut bytes = [0u8; 16];
-    let mut filled = false;
-
-    #[cfg(unix)]
-    {
-        use std::fs::File;
-        use std::io::Read;
-        if let Ok(mut f) = File::open("/dev/urandom") {
-            if f.read_exact(&mut bytes).is_ok() {
-                filled = true;
+    let filled = {
+        #[cfg(unix)]
+        {
+            use std::fs::File;
+            use std::io::Read;
+            if let Ok(mut f) = File::open("/dev/urandom") {
+                if f.read_exact(&mut bytes).is_ok() {
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
         }
-    }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
 
     if !filled {
         let now = SystemTime::now()

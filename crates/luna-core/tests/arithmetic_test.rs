@@ -1,21 +1,22 @@
 use luna_core::LunaEngine;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_engine(tag: &str) -> (LunaEngine, String) {
+fn temp_engine(tag: &str) -> (LunaEngine, PathBuf) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = format!("/tmp/luna_arith_{}_{}.db", tag, nanos);
+    let path = std::env::temp_dir().join(format!("luna_arith_{}_{}.db", tag, nanos));
     let eng = LunaEngine::open(&path).expect("open temp db");
     (eng, path)
 }
 
-fn cleanup(path: &str) {
+fn cleanup(path: &Path) {
     let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(format!("{}.wal", path));
-    let _ = std::fs::remove_file(format!("{}.wal.pages", path));
-    let _ = std::fs::remove_file(format!("{}.lock", path));
+    let _ = std::fs::remove_file(format!("{}.wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}.wal.pages", path.display()));
+    let _ = std::fs::remove_file(format!("{}.lock", path.display()));
 }
 
 #[test]
