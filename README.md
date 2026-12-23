@@ -8,13 +8,13 @@
 
 ## English
 
-**sqlite-luna** is a zero-dependency (`std`-only Rust) dual-core (**OLTP + OLAP**) embedded and multiplayer database engine designed for modern hardware, AI/RAG workloads, and fast single-binary deployment.
+**sqlite-luna** is a zero-dependency (`std`-only Rust) dual-core (**OLTP + OLAP**) embedded database engine with a client-server mode, designed for modern hardware, AI/RAG workloads, and fast single-binary deployment.
 
 ### Key Features
 
 * **Zero External Dependencies:** Pure Rust standard library (`luna-core`, `luna-server`, `luna-client`) plus dependency-free SDKs for **Python, JavaScript, Go, and C#**.
 * **Dual-Core Execution (OLTP + OLAP) & Fast Paths:**
-  * **OLTP-Core:** Session-isolated transactions (`BEGIN` / `COMMIT` / `ROLLBACK`), **Chunked Copy-on-Write MVCC** (`ChunkedRows` with 1024-row `Arc` chunks for O(log N) writes), WAL persistence, and optional group-commit batching.
+  * **OLTP-Core:** Session-isolated transactions (`BEGIN` / `COMMIT` / `ROLLBACK`) with named `SAVEPOINT` / `ROLLBACK TO` / `RELEASE`; a standalone savepoint starts an implicit transaction, and releasing its outermost savepoint commits it. Also includes **Chunked Copy-on-Write MVCC** (`ChunkedRows` with 1024-row `Arc` chunks for O(log N) writes), WAL persistence, and optional group-commit batching.
   * **OLAP-Core:** Aggregations (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), `GROUP BY` + `HAVING`, `INNER` / `LEFT JOIN`, `SELECT DISTINCT`, `UNION` / `UNION ALL`, and `WITH` Common Table Expressions (CTEs).
   * **Query Engine Fast Paths:** `O(1)` unfiltered `SELECT COUNT(*)`, ID range index scans (`WHERE id BETWEEN ...`, `>=`, `<=`, `>`, `<`), and early-exit `LIMIT` / `OFFSET` scans (including reverse `ORDER BY id DESC` without sorting).
   * **MVCC-Aware LRU Query Cache & Prepared Statements:** Automatic version-stamped LRU read cache (`SHOW CACHE STATS`, `CLEAR CACHE`) invalidated on any write, plus injection-safe `PREPARE <name> AS <sql>`, `EXECUTE <name>(...)` (`?` / `$1` placeholders), and `DEALLOCATE [PREPARE] <name>`.
@@ -54,6 +54,8 @@ cargo run --release --bin sqlite-luna-client -- 127.0.0.1:7433
 cargo run --release --bin sqlite-luna-client -- --mode=csv 127.0.0.1:7433 "SHOW TABLES;"
 ```
 
+If no database path is supplied, the server uses `LUNA_DB_PATH` when set; otherwise it creates `luna.db` in the platform's user data directory (`%LOCALAPPDATA%\sqlite-luna` on Windows, `$XDG_DATA_HOME/sqlite-luna` or `~/.local/share/sqlite-luna` on Linux, and `~/Library/Application Support/sqlite-luna` on macOS). The database remains a separate writable file; pass an explicit path to keep it beside a portable executable.
+
 #### Docker (Leader + Follower Cluster)
 
 ```bash
@@ -64,6 +66,7 @@ docker compose up --build
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
+| `LUNA_DB_PATH` | Database file path when no command-line path is supplied | Platform user data directory |
 | `LUNA_BIND_ADDR` | Bind address (`127.0.0.1` loopback by default for safety) | `127.0.0.1` |
 | `LUNA_DB_KEY` | Enables ChaCha20+HMAC-SHA256 WAL & backup encryption | *(disabled)* |
 | `LUNA_API_KEY` | Enforces `X-API-Key` / `Bearer` (HTTP) and `AUTH` (TCP) | *(disabled)* |
@@ -91,13 +94,13 @@ Ready-to-use, zero-dependency clients with full API parity (`query`, `batch`, `t
 
 ## Türkçe
 
-**sqlite-luna**, harici bağımlılık içermeyen (yalnızca Rust `std`), modern donanımlar, yapay zeka/RAG iş yükleri ve tek ikili dosya ile hızlı dağıtım için sıfırdan tasarlanmış çift çekirdekli (**OLTP + OLAP**) bir gömülü ve çok oyunculu (multiplayer) veritabanı motorudur.
+**sqlite-luna**, harici bağımlılık içermeyen (yalnızca Rust `std`), modern donanımlar, yapay zeka/RAG iş yükleri ve tek ikili dosya ile hızlı dağıtım için sıfırdan tasarlanmış çift çekirdekli (**OLTP + OLAP**) bir gömülü veritabanı motorudur ve istemci-sunucu modunu destekler.
 
 ### Temel Özellikler
 
 * **Sıfır Harici Bağımlılık:** Saf Rust standart kütüphanesi (`luna-core`, `luna-server`, `luna-client`) ve **Python, JavaScript, Go, C#** için bağımlılıksız SDK'lar.
 * **Çift Çekirdekli Yürütme (OLTP + OLAP) & Hızlandırma Yolları:**
-  * **OLTP-Core:** Oturum bazlı yalıtılmış işlemler (`BEGIN` / `COMMIT` / `ROLLBACK`), 1024 satırlık `Arc` parçalarıyla **Chunked Copy-on-Write MVCC** (`ChunkedRows`), WAL kalıcılığı ve isteğe bağlı group-commit toplu `fsync`.
+  * **OLTP-Core:** Adlandırılmış `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` desteğiyle oturum bazlı yalıtılmış işlemler (`BEGIN` / `COMMIT` / `ROLLBACK`); tek başına kullanılan savepoint örtük işlem başlatır ve en dıştaki savepoint’in bırakılması işlemi commit eder. Ayrıca 1024 satırlık `Arc` parçalarıyla **Chunked Copy-on-Write MVCC** (`ChunkedRows`), WAL kalıcılığı ve isteğe bağlı group-commit toplu `fsync`.
   * **OLAP-Core:** Agregasyonlar (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), `GROUP BY` + `HAVING`, `INNER` / `LEFT JOIN`, `SELECT DISTINCT`, `UNION` / `UNION ALL` ve `WITH` Ortak Tablo İfadeleri (CTE).
   * **Sorgu Motoru Hızlı Yolları:** Filtresiz `SELECT COUNT(*)` için `O(1)` yanıt, `WHERE id` aralık taramaları (`BETWEEN`, `>=`, `<=`, `>`, `<`) ve `ORDER BY id DESC` dahil erken çıkışlı `LIMIT` / `OFFSET` taraması.
   * **MVCC Uyumlu LRU Sorgu Önbelleği & Hazırlanmış Sorgular:** Her yazmada otomatik geçersiz kılınan sürüm damgalı LRU okuma önbelleği (`SHOW CACHE STATS`, `CLEAR CACHE`) ve SQL enjeksiyonuna dayanıklı `PREPARE <ad> AS <sql>`, `EXECUTE <ad>(...)` (`?` / `$1`) ile `DEALLOCATE [PREPARE] <ad>`.
@@ -116,7 +119,7 @@ Ready-to-use, zero-dependency clients with full API parity (`query`, `batch`, `t
   * **Bütünlük & Kilitleme:** IEEE **CRC32** (`CHK:`) WAL doğrulaması, sıkı `fsync` (`sync_data()`), PID canlılık kontrollü süreç `.lock` kilidi ve `0600` Unix dosya izinleri.
   * **4 KB İkili Sayfa Motoru & LRU Buffer Pool (`pager.rs`):** CRC32 korumalı 4096 baytlık slotted sayfalar, kirli sayfa önbellek yönetimi, `SHOW PAGER STATS` ve `VERIFY PAGER`.
 * **MVCC Zaman Yolculuğu (Time-Travel):** `SELECT ... FROM tablo AS OF VERSION <n>` ve `SHOW VERSIONS`.
-* **Multiplayer Sunucu, Web Studio PRO & Replikasyon:**
+* **Sunucu, Web Studio PRO & Replikasyon:**
   * Yerleşik **Web Studio PRO** (`http://127.0.0.1:7432`): Bootstrap 5.3 Karanlık/Aydınlık tema, Çoklu Veritabanı yönetimi, `.db` dosyasına kaydedilen **Kayıtlı Sorgular** (`/api/saved-queries`) ve **Panel Ayarları** (`/api/settings`), canlı **Şema & SVG ER Diyagramı** (`/api/schema`), **Toplu İşlem / Batch Processing** (`/api/batch`), **Performans Profiler** (P50/P95/P99 sparkline, Slow Query Log, MVCC Sorgu Önbelleği kartı ve Motor µs / Ağ RTT ayrımlı Mini Benchmark).
   * **HTTP/1.1 Keep-Alive**, **WAF** (path traversal/XSS/boyut/hız sınırı), sabit boyutlu `ThreadPool` (`LUNA_WORKERS`), Prometheus **`/metrics`**, **`/api/health`** ve yeniden denemeli sınırlı kuyruklu **Leader-Follower Replikasyonu** (`LUNA_REPLICA_PEERS` -> `/api/replicate`).
   * `LUNA_API_KEY` doğrulamalı (`AUTH <key>`), çok satırlı SQL, `--mode table|csv|json` ve `.tables`, `.stats`, `.cache`, `.pager`, `.versions`, `.timing`, `.mode`, `.export <dosya.csv>` meta komutlarına sahip TCP sunucusu (`127.0.0.1:7433`) ve CLI istemcisi (`sqlite-luna-client`).
@@ -137,6 +140,8 @@ cargo run --release --bin sqlite-luna-client -- 127.0.0.1:7433
 cargo run --release --bin sqlite-luna-client -- --mode=csv 127.0.0.1:7433 "SHOW TABLES;"
 ```
 
+Veritabanı yolu komut satırında verilmezse önce `LUNA_DB_PATH`, o da ayarlı değilse platformun kullanıcı veri dizini kullanılır (Windows: `%LOCALAPPDATA%\sqlite-luna`, Linux: `$XDG_DATA_HOME/sqlite-luna` veya `~/.local/share/sqlite-luna`, macOS: `~/Library/Application Support/sqlite-luna`). Veritabanı yazılabilir ayrı bir dosyadır; taşınabilir EXE yanında tutmak için açık yol belirtin.
+
 #### Docker (Leader + Follower Kümesi)
 
 ```bash
@@ -147,6 +152,7 @@ docker compose up --build
 
 | Değişken | Açıklama | Varsayılan |
 | :--- | :--- | :--- |
+| `LUNA_DB_PATH` | Komut satırında yol verilmediğinde kullanılacak veritabanı dosyası | Platform kullanıcı veri dizini |
 | `LUNA_BIND_ADDR` | Sunucu dinleme adresi (güvenlik için varsayılan loopback) | `127.0.0.1` |
 | `LUNA_DB_KEY` | ChaCha20+HMAC-SHA256 WAL ve yedek şifrelemesini açar | *(kapalı)* |
 | `LUNA_API_KEY` | HTTP (`X-API-Key` / `Bearer`) ve TCP (`AUTH`) doğrulamasını zorunlu kılar | *(kapalı)* |

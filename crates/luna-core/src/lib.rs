@@ -2664,6 +2664,42 @@ fn is_valid_sql_identifier(name: &str) -> bool {
         })
 }
 
+fn take_sql_word(input: &str) -> (&str, &str) {
+    let split_at = input.find(char::is_whitespace).unwrap_or(input.len());
+    (&input[..split_at], input[split_at..].trim_start())
+}
+
+fn parse_savepoint_name(input: &str, allow_keyword: bool) -> Result<String, String> {
+    let (first, rest) = take_sql_word(input.trim());
+    let name = if allow_keyword && first.eq_ignore_ascii_case("SAVEPOINT") {
+        let (name, trailing) = take_sql_word(rest);
+        if !trailing.is_empty() {
+            return Err("Expected one savepoint name.".into());
+        }
+        name
+    } else if rest.is_empty() {
+        first
+    } else {
+        return Err("Expected one savepoint name.".into());
+    };
+
+    if !is_valid_sql_identifier(name) {
+        return Err(format!("Invalid savepoint name '{}'.", name));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+fn transaction_result(start: &Instant, ok: bool, message: impl Into<String>) -> QueryResult {
+    QueryResult {
+        ok,
+        engine_core: "OLTP-Core",
+        elapsed_us: start.elapsed().as_micros(),
+        columns: vec![],
+        rows: vec![],
+        message: message.into(),
+    }
+}
+
 struct ExecDepthGuard;
 impl ExecDepthGuard {
     fn enter() -> Result<Self, String> {
@@ -2737,6 +2773,16 @@ struct TransactionState {
     owner_session: Option<u64>,
     snapshot: Option<EngineSnapshot>,
     wal_buffer: Vec<String>,
+    has_writes: bool,
+    savepoints: Vec<TransactionSavepoint>,
+    savepoint_started_transaction: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TransactionSavepoint {
+    name: String,
+    snapshot: EngineSnapshot,
+    wal_len: usize,
     has_writes: bool,
 }
 
@@ -3303,6 +3349,52 @@ impl LunaEngine {
             cache.order.clear();
             cache.total_bytes = 0;
         }
+    }
+
+    fn capture_engine_snapshot(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            tables: self
+                .tables
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            views: self.views.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            triggers: self
+                .triggers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            secondary_indexes: self
+                .secondary_indexes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            vector_indexes: self
+                .vector_indexes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            fts_indexes: self
+                .fts_indexes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+
+    fn restore_engine_snapshot(&self, snapshot: EngineSnapshot) {
+        *self.tables.write().unwrap_or_else(|e| e.into_inner()) = snapshot.tables;
+        *self.views.write().unwrap_or_else(|e| e.into_inner()) = snapshot.views;
+        *self.triggers.write().unwrap_or_else(|e| e.into_inner()) = snapshot.triggers;
+        *self
+            .secondary_indexes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = snapshot.secondary_indexes;
+        *self
+            .vector_indexes
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = snapshot.vector_indexes;
+        *self.fts_indexes.write().unwrap_or_else(|e| e.into_inner()) = snapshot.fts_indexes;
     }
 
     fn ensure_can_write(&self, sql: &str, write_wal: bool) -> Result<(), String> {
@@ -5725,6 +5817,125 @@ impl LunaEngine {
             return res;
         }
 
+        let (first_word, first_rest) = take_sql_word(trimmed);
+        if first_word.eq_ignore_ascii_case("SAVEPOINT") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let name = match parse_savepoint_name(first_rest, false) {
+                Ok(name) => name,
+                Err(message) => return transaction_result(&start, false, message),
+            };
+            let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
+            if tx.active && tx.owner_session != Some(current_session_key()) {
+                return transaction_result(
+                    &start,
+                    false,
+                    "Transaction belongs to another session.",
+                );
+            }
+            let snapshot = if tx.active {
+                self.capture_engine_snapshot()
+            } else {
+                let snapshot = self.capture_engine_snapshot();
+                tx.active = true;
+                tx.owner_session = Some(current_session_key());
+                tx.snapshot = Some(snapshot.clone());
+                tx.wal_buffer.clear();
+                tx.has_writes = false;
+                tx.savepoints.clear();
+                tx.savepoint_started_transaction = true;
+                snapshot
+            };
+            let wal_len = tx.wal_buffer.len();
+            let has_writes = tx.has_writes;
+            tx.savepoints.push(TransactionSavepoint {
+                name: name.clone(),
+                snapshot,
+                wal_len,
+                has_writes,
+            });
+            return transaction_result(&start, true, format!("Savepoint '{}' created.", name));
+        }
+
+        let (second_word, second_rest) = take_sql_word(first_rest);
+        if first_word.eq_ignore_ascii_case("ROLLBACK") && second_word.eq_ignore_ascii_case("TO") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let name = match parse_savepoint_name(second_rest, true) {
+                Ok(name) => name,
+                Err(message) => return transaction_result(&start, false, message),
+            };
+            let snapshot = {
+                let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
+                if !tx.active {
+                    return transaction_result(&start, false, "No active transaction.");
+                }
+                if tx.owner_session != Some(current_session_key()) {
+                    return transaction_result(
+                        &start,
+                        false,
+                        "Transaction belongs to another session.",
+                    );
+                }
+                let Some(index) = tx
+                    .savepoints
+                    .iter()
+                    .rposition(|savepoint| savepoint.name.eq_ignore_ascii_case(&name))
+                else {
+                    return transaction_result(
+                        &start,
+                        false,
+                        format!("Savepoint '{}' does not exist.", name),
+                    );
+                };
+                let savepoint = tx.savepoints[index].clone();
+                tx.wal_buffer.truncate(savepoint.wal_len);
+                tx.has_writes = savepoint.has_writes;
+                tx.savepoints.truncate(index + 1);
+                savepoint.snapshot
+            };
+            self.restore_engine_snapshot(snapshot);
+            return transaction_result(&start, true, format!("Rolled back to '{}'.", name));
+        }
+
+        if first_word.eq_ignore_ascii_case("RELEASE") {
+            self.oltp_queries.fetch_add(1, Ordering::Relaxed);
+            let name = match parse_savepoint_name(first_rest, true) {
+                Ok(name) => name,
+                Err(message) => return transaction_result(&start, false, message),
+            };
+            let should_commit = {
+                let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
+                if !tx.active {
+                    return transaction_result(&start, false, "No active transaction.");
+                }
+                if tx.owner_session != Some(current_session_key()) {
+                    return transaction_result(
+                        &start,
+                        false,
+                        "Transaction belongs to another session.",
+                    );
+                }
+                let Some(index) = tx
+                    .savepoints
+                    .iter()
+                    .rposition(|savepoint| savepoint.name.eq_ignore_ascii_case(&name))
+                else {
+                    return transaction_result(
+                        &start,
+                        false,
+                        format!("Savepoint '{}' does not exist.", name),
+                    );
+                };
+                tx.savepoints.truncate(index);
+                tx.savepoint_started_transaction && tx.savepoints.is_empty()
+            };
+            if should_commit {
+                let mut result = self.execute_internal("COMMIT", write_wal);
+                result.message = format!("Savepoint '{}' released. {}", name, result.message);
+                return result;
+            }
+            return transaction_result(&start, true, format!("Savepoint '{}' released.", name));
+        }
+
         if upper == "BEGIN" || upper == "BEGIN TRANSACTION" {
             self.oltp_queries.fetch_add(1, Ordering::Relaxed);
             let mut tx = self.tx_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -5738,39 +5949,14 @@ impl LunaEngine {
                     message: "Transaction already active.".into(),
                 };
             }
-            let snap = EngineSnapshot {
-                tables: self
-                    .tables
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-                views: self.views.read().unwrap_or_else(|e| e.into_inner()).clone(),
-                triggers: self
-                    .triggers
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-                secondary_indexes: self
-                    .secondary_indexes
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-                vector_indexes: self
-                    .vector_indexes
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-                fts_indexes: self
-                    .fts_indexes
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-            };
+            let snap = self.capture_engine_snapshot();
             tx.active = true;
             tx.owner_session = Some(current_session_key());
             tx.snapshot = Some(snap);
             tx.wal_buffer.clear();
             tx.has_writes = false;
+            tx.savepoints.clear();
+            tx.savepoint_started_transaction = false;
             return QueryResult {
                 ok: true,
                 engine_core: "OLTP-Core",
@@ -5811,22 +5997,13 @@ impl LunaEngine {
                 tx.active = false;
                 tx.owner_session = None;
                 tx.has_writes = false;
+                tx.savepoints.clear();
+                tx.savepoint_started_transaction = false;
                 (stmts, hw, snap)
             };
             if let Err(e) = self.append_wal_batch(&wal_stmts) {
                 if let Some(s) = snap {
-                    *self.tables.write().unwrap_or_else(|e| e.into_inner()) = s.tables;
-                    *self.views.write().unwrap_or_else(|e| e.into_inner()) = s.views;
-                    *self.triggers.write().unwrap_or_else(|e| e.into_inner()) = s.triggers;
-                    *self
-                        .secondary_indexes
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = s.secondary_indexes;
-                    *self
-                        .vector_indexes
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = s.vector_indexes;
-                    *self.fts_indexes.write().unwrap_or_else(|e| e.into_inner()) = s.fts_indexes;
+                    self.restore_engine_snapshot(s);
                 }
                 return QueryResult {
                     ok: false,
@@ -5878,21 +6055,12 @@ impl LunaEngine {
                 tx.active = false;
                 tx.owner_session = None;
                 tx.has_writes = false;
+                tx.savepoints.clear();
+                tx.savepoint_started_transaction = false;
                 tx.snapshot.take()
             };
             if let Some(s) = snap {
-                *self.tables.write().unwrap_or_else(|e| e.into_inner()) = s.tables;
-                *self.views.write().unwrap_or_else(|e| e.into_inner()) = s.views;
-                *self.triggers.write().unwrap_or_else(|e| e.into_inner()) = s.triggers;
-                *self
-                    .secondary_indexes
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = s.secondary_indexes;
-                *self
-                    .vector_indexes
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = s.vector_indexes;
-                *self.fts_indexes.write().unwrap_or_else(|e| e.into_inner()) = s.fts_indexes;
+                self.restore_engine_snapshot(s);
             }
             return QueryResult {
                 ok: true,

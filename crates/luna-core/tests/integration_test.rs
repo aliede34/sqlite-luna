@@ -504,6 +504,99 @@ fn test_transactions_begin_commit_rollback_and_alter_table() {
 }
 
 #[test]
+fn test_savepoints_rollback_nested_changes_and_persist_release() {
+    let tmp = TempDb::new("luna_test_savepoints");
+    {
+        let eng = LunaEngine::open(&tmp.db).expect("open failed");
+        assert!(eng.execute("CREATE TABLE items (name, value)").ok);
+        assert!(eng.execute("INSERT INTO items VALUES ('base', '1')").ok);
+        assert!(eng.execute("BEGIN").ok);
+        assert!(eng.execute("INSERT INTO items VALUES ('before', '2')").ok);
+        assert!(eng.execute("SAVEPOINT outer").ok);
+        assert!(
+            eng.execute("UPDATE items SET value = 'changed' WHERE name = 'base'")
+                .ok
+        );
+        assert!(eng.execute("SAVEPOINT inner").ok);
+        assert!(eng.execute("INSERT INTO items VALUES ('discard', '3')").ok);
+
+        assert!(eng.execute("ROLLBACK TO SAVEPOINT OUTER").ok);
+        let rolled_back = eng.execute("SELECT name, value FROM items ORDER BY id ASC");
+        assert_eq!(
+            rolled_back.rows,
+            vec![vec!["base", "1"], vec!["before", "2"],]
+        );
+        assert!(!eng.execute("ROLLBACK TO inner").ok);
+
+        assert!(eng.execute("INSERT INTO items VALUES ('after', '4')").ok);
+        assert!(eng.execute("RELEASE outer").ok);
+        assert!(eng.execute("COMMIT").ok);
+    }
+
+    let reopened = LunaEngine::open(&tmp.db).expect("reopen failed");
+    let persisted = reopened.execute("SELECT name, value FROM items ORDER BY id ASC");
+    assert!(persisted.ok);
+    assert_eq!(
+        persisted.rows,
+        vec![vec!["base", "1"], vec!["before", "2"], vec!["after", "4"],]
+    );
+}
+
+#[test]
+fn test_savepoint_implicit_transaction_duplicate_names_and_session_ownership() {
+    let tmp = TempDb::new("luna_test_savepoint_implicit");
+    let eng = LunaEngine::open(&tmp.db).expect("open failed");
+    assert!(eng.execute("CREATE TABLE items (name)").ok);
+
+    assert!(eng.execute("SAVEPOINT work").ok);
+    assert!(eng.execute("INSERT INTO items VALUES ('discard')").ok);
+    assert!(eng.execute("ROLLBACK TO work").ok);
+    assert!(eng.execute("INSERT INTO items VALUES ('keep')").ok);
+    assert!(eng.execute("RELEASE SAVEPOINT work").ok);
+    assert_eq!(
+        eng.execute("SELECT name FROM items").rows,
+        vec![vec!["keep"]]
+    );
+
+    let batch = eng.execute_batch(
+        "SAVEPOINT batch; INSERT INTO items VALUES ('discard'); ROLLBACK TO batch; INSERT INTO items VALUES ('batch-keep'); RELEASE batch",
+    );
+    assert!(batch.ok, "savepoint batch failed: {}", batch.message);
+    assert_eq!(
+        eng.execute("SELECT name FROM items ORDER BY id ASC").rows,
+        vec![vec!["keep"], vec!["batch-keep"]]
+    );
+
+    assert!(eng.execute_in_session("SAVEPOINT owner", 101).ok);
+    assert!(!eng.execute_in_session("SAVEPOINT other", 202).ok);
+    assert!(eng.execute_in_session("RELEASE owner", 101).ok);
+
+    assert!(eng.execute("BEGIN").ok);
+    assert!(eng.execute("SAVEPOINT duplicate").ok);
+    assert!(eng.execute("INSERT INTO items VALUES ('outer')").ok);
+    assert!(eng.execute("SAVEPOINT DUPLICATE").ok);
+    assert!(eng.execute("INSERT INTO items VALUES ('inner')").ok);
+    assert!(eng.execute("ROLLBACK TO duplicate").ok);
+    assert!(eng.execute("RELEASE duplicate").ok);
+    assert_eq!(eng.execute("SELECT name FROM items").rows.len(), 3);
+    assert!(eng.execute("ROLLBACK TO duplicate").ok);
+    assert_eq!(
+        eng.execute("SELECT name FROM items ORDER BY id ASC").rows,
+        vec![vec!["keep"], vec!["batch-keep"]]
+    );
+    assert!(eng.execute("ROLLBACK").ok);
+    drop(eng);
+
+    let reopened = LunaEngine::open(&tmp.db).expect("reopen failed");
+    assert_eq!(
+        reopened
+            .execute("SELECT name FROM items ORDER BY id ASC")
+            .rows,
+        vec![vec!["keep"], vec!["batch-keep"]]
+    );
+}
+
+#[test]
 fn test_secondary_index_hnsw_vector_and_bm25_fts() {
     let tmp = TempDb::new("luna_test_indexes");
     {

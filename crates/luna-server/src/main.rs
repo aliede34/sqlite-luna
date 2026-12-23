@@ -2,6 +2,7 @@ use luna_core::{LunaEngine, QueryResult};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -2676,7 +2677,7 @@ type DbRegistry = Mutex<(String, HashMap<String, Arc<LunaEngine>>)>;
 fn handle_http(
     mut stream: TcpStream,
     engine: Arc<LunaEngine>,
-    default_db_path: String,
+    default_db_path: PathBuf,
     rate_map: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     replica_peers: Arc<Vec<String>>,
     workers: usize,
@@ -2939,12 +2940,12 @@ fn handle_http(
             }
         }
 
-        let db_base_dir = std::path::Path::new(&default_db_path)
+        let db_base_dir = default_db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_path_buf();
-        let default_db_name = std::path::Path::new(&default_db_path)
+        let default_db_name = default_db_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("luna.db")
@@ -3666,11 +3667,67 @@ fn handle_tcp_client(
     }
 }
 
+#[cfg(windows)]
+fn user_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+#[cfg(target_os = "macos")]
+fn user_data_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join("Library").join("Application Support"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn user_data_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(".local").join("share"))
+        })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn user_data_dir() -> Option<PathBuf> {
+    None
+}
+
+fn default_database_path() -> PathBuf {
+    user_data_dir()
+        .map(|dir| dir.join("sqlite-luna").join("luna.db"))
+        .unwrap_or_else(|| PathBuf::from("luna.db"))
+}
+
+fn resolve_database_path(
+    cli_path: Option<PathBuf>,
+    env_path: Option<PathBuf>,
+    default_path: PathBuf,
+) -> PathBuf {
+    cli_path.or(env_path).unwrap_or(default_path)
+}
+
 fn main() {
     START_TIME.get_or_init(Instant::now);
-    let db_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "luna.db".to_string());
+    let cli_db_path = std::env::args_os().nth(1).map(PathBuf::from);
+    let env_db_path = std::env::var_os("LUNA_DB_PATH")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let db_path = resolve_database_path(cli_db_path, env_db_path, default_database_path());
+    if let Some(parent) = db_path.parent().filter(|path| !path.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| {
+            panic!(
+                "Failed to create database directory '{}': {}",
+                parent.display(),
+                e
+            )
+        });
+    }
     let engine = Arc::new(LunaEngine::open(&db_path).expect("Failed to open database"));
     let cdc = Arc::new(CdcBroadcaster::new(512));
 
@@ -3768,7 +3825,8 @@ fn main() {
     let tcp_listener = TcpListener::bind(&tcp_bind).expect("Failed to bind TCP on 7433");
     println!(
         "[sqlite-luna-server] TCP Sunucu: {} (DB: {})",
-        tcp_bind, db_path
+        tcp_bind,
+        db_path.display()
     );
     for stream in tcp_listener.incoming().flatten() {
         let eng = Arc::clone(&engine);
@@ -3781,6 +3839,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_database_path_precedence() {
+        let fallback = PathBuf::from("default.db");
+        let configured = PathBuf::from("configured.db");
+        let cli = PathBuf::from("explicit.db");
+
+        assert_eq!(
+            resolve_database_path(None, None, fallback.clone()),
+            fallback
+        );
+        assert_eq!(
+            resolve_database_path(None, Some(configured.clone()), PathBuf::new()),
+            configured
+        );
+        assert_eq!(
+            resolve_database_path(Some(cli.clone()), Some(configured), PathBuf::new()),
+            cli
+        );
+    }
 
     #[test]
     fn test_json_escape() {
@@ -4071,7 +4149,7 @@ mod tests {
 
         let srv_engine = Arc::clone(&engine);
         let srv_cdc = Arc::clone(&cdc);
-        let srv_db_path = db_path.clone();
+        let srv_db_path = PathBuf::from(db_path);
         let srv = thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
                 handle_http(stream, srv_engine, srv_db_path, rate_map, peers, 4, srv_cdc);
